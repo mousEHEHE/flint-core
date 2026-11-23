@@ -7,7 +7,7 @@ use alacritty_terminal::selection::{
     Selection, SelectionRange as AlacSelectionRange, SelectionType as AlacSelectionType,
 };
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::term::{ClipboardType, Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{ClearMode, Color, CursorShape, Handler, Processor};
 
 use crate::shell::{
@@ -20,14 +20,27 @@ const SCROLLBACK_LINES: usize = 10_000;
 
 /// Collects the emulator's answers to terminal queries (cursor position, device
 /// attributes) for the server. vim and tmux ask at startup and wait for them.
+/// Also keeps the last OSC 52 copy: apps that grab the mouse (Claude Code, tmux) copy that way.
 #[derive(Clone, Default)]
-struct ReplyCollector(Arc<Mutex<Vec<u8>>>);
+struct ReplyCollector {
+    replies: Arc<Mutex<Vec<u8>>>,
+    copied: Arc<Mutex<Option<String>>>,
+}
 
 impl EventListener for ReplyCollector {
     fn send_event(&self, event: Event) {
-        let Event::PtyWrite(text) = event else { return };
-        if let Ok(mut replies) = self.0.lock() {
-            replies.extend_from_slice(text.as_bytes());
+        match event {
+            Event::PtyWrite(text) => {
+                if let Ok(mut replies) = self.replies.lock() {
+                    replies.extend_from_slice(text.as_bytes());
+                }
+            }
+            Event::ClipboardStore(ClipboardType::Clipboard, text) => {
+                if let Ok(mut copied) = self.copied.lock() {
+                    *copied = Some(text);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -100,10 +113,15 @@ impl TermEmulator {
     /// Answers since the last call; send them to the server after each [`Self::advance`].
     pub fn take_replies(&mut self) -> Vec<u8> {
         self.replies
-            .0
+            .replies
             .lock()
             .map(|mut replies| std::mem::take(&mut *replies))
             .unwrap_or_default()
+    }
+
+    /// Text an app put on the clipboard with OSC 52 since the last call.
+    pub fn take_copied(&mut self) -> Option<String> {
+        self.replies.copied.lock().ok()?.take()
     }
 
     /// Absolute lines do not move with their text: shift the match up by the rows pushed into
@@ -614,6 +632,15 @@ mod tests {
         emulator.advance(b"ab\x1b[6n\x1b[c");
         assert_eq!(emulator.take_replies(), b"\x1b[1;3R\x1b[?6c".to_vec());
         assert!(emulator.take_replies().is_empty());
+    }
+
+    #[test]
+    fn osc52_copy_is_taken_once() {
+        let mut emulator = TermEmulator::new(4, 20);
+        // "hello" in base64; the primary selection ("p") is ignored.
+        emulator.advance(b"\x1b]52;p;aWdub3Jl\x07\x1b]52;c;aGVsbG8=\x07");
+        assert_eq!(emulator.take_copied().as_deref(), Some("hello"));
+        assert!(emulator.take_copied().is_none());
     }
 
     #[test]

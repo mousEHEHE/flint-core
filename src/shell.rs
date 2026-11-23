@@ -261,6 +261,8 @@ pub enum ShellEvent {
     /// The channel went away with the connection.
     Disconnected,
     Error(String),
+    /// An app asked to put this text on the clipboard (OSC 52).
+    Copy(String),
 }
 
 pub struct TermSnapshot {
@@ -523,6 +525,9 @@ pub async fn handle_shell_commands(
                                 let _ = event_tx.send(ShellEvent::Error(format!("send reply: {e}"))).await;
                                 break;
                             }
+                        }
+                        if let Some(text) = emulator.take_copied() {
+                            let _ = event_tx.send(ShellEvent::Copy(text)).await;
                         }
                         if !is_shown(&window_visibility, &tab_visibility) {
                             is_snapshot_stale = true;
