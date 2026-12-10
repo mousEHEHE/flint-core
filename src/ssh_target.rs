@@ -113,6 +113,15 @@ pub fn parse_ssh_target(input: &str) -> Option<SshTarget> {
 /// For text pasted into a "Host" field: also takes a bare `host:port`. `None` for a
 /// lone host name, since then nothing moves to other fields.
 pub fn parse_host_field(input: &str) -> Option<SshTarget> {
+    if let Some(host) = web_link_host(input) {
+        return Some(SshTarget {
+            user: None,
+            host,
+            port: None,
+            jump: None,
+            ignored_options: Vec::new(),
+        });
+    }
     let target = parse_ssh_target(input).or_else(|| {
         let (user, host, port) = split_hop_address(input)?;
         if !is_plausible_host(&host) || port == Some(0) {
@@ -130,6 +139,21 @@ pub fn parse_host_field(input: &str) -> Option<SshTarget> {
     // `ssh host` has no extra parts but the field should still end up as `host`.
     let is_command = input.trim() != target.host;
     (has_extra_parts || is_command).then_some(target)
+}
+
+/// Chat apps copy a bare IP as `https://1.2.3.4/`. The link's port is a web port,
+/// not the ssh one, so only the host is kept.
+pub fn web_link_host(input: &str) -> Option<String> {
+    let input = input.trim();
+    let rest = ["https://", "http://"].iter().find_map(|scheme| {
+        let prefix = input.get(..scheme.len())?;
+        prefix
+            .eq_ignore_ascii_case(scheme)
+            .then(|| &input[scheme.len()..])
+    })?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let (_, host, _) = split_hop_address(authority)?;
+    is_plausible_host(&host).then_some(host)
 }
 
 /// By label first, then by address. A hop list (`a,b`) never matches: an entry has
@@ -422,6 +446,22 @@ mod tests {
             Some(target(None, "2001:db8::1", Some(22)))
         );
         assert_eq!(parse_host_field("not a host"), None);
+    }
+
+    #[test]
+    fn host_field_keeps_only_the_host_of_a_web_link() {
+        for link in [
+            "https://10.0.3.7",
+            "http://10.0.3.7/",
+            " HTTPS://10.0.3.7:8443/path?q=1 ",
+        ] {
+            assert_eq!(parse_host_field(link), Some(target(None, "10.0.3.7", None)));
+        }
+        assert_eq!(
+            parse_host_field("https://[2001:db8::1]/"),
+            Some(target(None, "2001:db8::1", None))
+        );
+        assert_eq!(parse_host_field("https://"), None);
     }
 
     #[test]
