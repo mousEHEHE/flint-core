@@ -17,6 +17,9 @@ static IS_WINDOW_VISIBLE: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch
 /// and drops the rest, and copying a big screen costs more than parsing its output.
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(4);
 
+/// A hidden tab tells the UI about new output at most this often, not per chunk.
+const HIDDEN_OUTPUT_INTERVAL: Duration = Duration::from_secs(1);
+
 pub fn is_window_visible() -> bool {
     *IS_WINDOW_VISIBLE.borrow()
 }
@@ -263,6 +266,8 @@ pub enum ShellEvent {
     Error(String),
     /// An app asked to put this text on the clipboard (OSC 52).
     Copy(String),
+    /// Output came in while the tab was hidden.
+    HiddenOutput,
 }
 
 pub struct TermSnapshot {
@@ -415,6 +420,7 @@ pub async fn handle_shell_commands(
     // Output came in that the UI has not seen yet; the timer sends it.
     let mut is_snapshot_due = false;
     let mut last_snapshot_at = Instant::now();
+    let mut last_hidden_output_at: Option<Instant> = None;
     let snapshot_timer = tokio::time::sleep(Duration::ZERO);
     tokio::pin!(snapshot_timer);
 
@@ -531,6 +537,10 @@ pub async fn handle_shell_commands(
                         }
                         if !is_shown(&window_visibility, &tab_visibility) {
                             is_snapshot_stale = true;
+                            if last_hidden_output_at.is_none_or(|at| at.elapsed() >= HIDDEN_OUTPUT_INTERVAL) {
+                                last_hidden_output_at = Some(Instant::now());
+                                let _ = event_tx.send(ShellEvent::HiddenOutput).await;
+                            }
                         } else if last_snapshot_at.elapsed() >= SNAPSHOT_INTERVAL {
                             // A keystroke's echo goes out at once.
                             is_snapshot_due = false;
