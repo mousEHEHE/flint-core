@@ -62,6 +62,11 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 /// Round-trips dominate for small files, so overlap is the main speed lever.
 const FOLDER_FILE_CONCURRENCY: usize = 16;
 
+/// russh-sftp keeps one READ in flight per handle, so a large single file is
+/// read over several handles, each taking its own range.
+const PARALLEL_DOWNLOAD_MIN: u64 = 8 * 1024 * 1024;
+const PARALLEL_DOWNLOAD_HANDLES: u64 = 8;
+
 /// Full chunks of a folder upload in flight at once. Each chunk must be answered
 /// within the 10 s SFTP timeout, counted from queueing, so a slow uplink needs few.
 const FOLDER_WRITE_CONCURRENCY: usize = 4;
@@ -1265,15 +1270,27 @@ async fn run_connection(
             cmd = cmd_rx.recv() => {
                 let Ok(cmd) = cmd else { break };
                 match cmd {
+                    // Opens run in their own tasks so a shell never waits on an SFTP
+                    // handshake. Tasks start in arrival order, so the server sees
+                    // the channel opens in the order they were asked for.
                     SshCmd::OpenSftpChannel { reply } => {
-                        let _ = reply.send(open_sftp_channel(&*handle.read().await, self_tx.clone()).await);
+                        let (handle, self_tx) = (handle.clone(), self_tx.clone());
+                        tokio::task::spawn_local(async move {
+                            let _ = reply.send(open_sftp_channel(&*handle.read().await, self_tx).await);
+                        });
                     }
                     SshCmd::OpenShellChannel { rows, cols, reply } => {
-                        let shell = open_shell_channel(&*handle.read().await, rows, cols, forward_agent).await;
-                        let _ = reply.send(shell);
+                        let handle = handle.clone();
+                        tokio::task::spawn_local(async move {
+                            let shell = open_shell_channel(&*handle.read().await, rows, cols, forward_agent).await;
+                            let _ = reply.send(shell);
+                        });
                     }
                     SshCmd::OpenExec { cmd, reply } => {
-                        let _ = reply.send(open_exec_channel(&*handle.read().await, cmd).await);
+                        let handle = handle.clone();
+                        tokio::task::spawn_local(async move {
+                            let _ = reply.send(open_exec_channel(&*handle.read().await, cmd).await);
+                        });
                     }
                     SshCmd::StartForward { spec } => {
                         start_forward(
@@ -3255,7 +3272,7 @@ async fn download(
     let total = meta.and_then(|m| m.size).unwrap_or(0);
     let reporter =
         events.map(|tx| TransferReporter::new(tx, track.map(|t| t.id), base_name(remote), total));
-    download_file_streaming(sftp, remote, local, reporter.as_ref(), track).await?;
+    download_file_streaming(sftp, remote, local, Some(total), reporter.as_ref(), track).await?;
     Ok(0)
 }
 
@@ -3367,7 +3384,7 @@ async fn download_dir(
             if track.map(|t| t.canceled()).unwrap_or(false) {
                 return Err(anyhow::Error::new(TransferCanceled));
             }
-            download_file_streaming(sftp, &item.remote, &item.local, reporter, track)
+            download_file_streaming(sftp, &item.remote, &item.local, None, reporter, track)
                 .await
                 .map_err(|e| {
                     if e.is::<TransferCanceled>() {
@@ -3448,22 +3465,55 @@ async fn local_write_target(local: &std::path::Path) -> anyhow::Result<LocalTarg
 }
 
 /// Writes a `.flint-part` file that replaces the target only when whole, so a
-/// failed or canceled download leaves an existing file untouched.
+/// failed or canceled download leaves an existing file untouched. `parallel_len`
+/// (the remote size) lets a large file come over several handles.
 async fn download_file_streaming(
     sftp: &SftpSession,
     remote: &str,
     local: &std::path::Path,
+    parallel_len: Option<u64>,
     reporter: Option<&TransferReporter<'_>>,
     track: Option<&TransferTrack>,
 ) -> anyhow::Result<()> {
     let target = local_write_target(local).await?;
     let mut remote_file = sftp.open(remote).await?;
-    write_local_target(&mut remote_file, &target, reporter, track).await
+    let ranges = match parallel_len {
+        Some(len) if len >= PARALLEL_DOWNLOAD_MIN => open_ranges(sftp, remote, len).await,
+        _ => Vec::new(),
+    };
+    write_local_target(&mut remote_file, ranges, &target, reporter, track).await
 }
 
-/// Write everything `source` yields to `target` through a part file.
+/// One extra remote handle per range; empty when any of them fails to open, so
+/// the download falls back to one stream.
+async fn open_ranges(sftp: &SftpSession, remote: &str, len: u64) -> Vec<RemoteRange> {
+    let ranges = split_ranges(len, PARALLEL_DOWNLOAD_HANDLES);
+    let opened = futures::future::join_all(ranges.iter().map(|_| sftp.open(remote))).await;
+    match opened.into_iter().collect::<Result<Vec<_>, _>>() {
+        Ok(files) => files.into_iter().zip(ranges).collect(),
+        Err(e) => {
+            tracing::warn!(%e, remote, "no extra handles, downloading in one stream");
+            Vec::new()
+        }
+    }
+}
+
+type RemoteRange = (russh_sftp::client::fs::File, std::ops::Range<u64>);
+
+/// `[0, len)` in `parts` contiguous ranges, none empty.
+fn split_ranges(len: u64, parts: u64) -> Vec<std::ops::Range<u64>> {
+    let at = |i: u64| (len as u128 * i as u128 / parts as u128) as u64;
+    (0..parts)
+        .map(|i| at(i)..at(i + 1))
+        .filter(|range| !range.is_empty())
+        .collect()
+}
+
+/// Write everything `source` yields to `target` through a part file. With
+/// `ranges`, those handles are read instead of `source`.
 async fn write_local_target<R: tokio::io::AsyncRead + Unpin>(
     source: &mut R,
+    ranges: Vec<RemoteRange>,
     target: &LocalTarget,
     reporter: Option<&TransferReporter<'_>>,
     track: Option<&TransferTrack>,
@@ -3475,7 +3525,7 @@ async fn write_local_target<R: tokio::io::AsyncRead + Unpin>(
         // target may still be writable in place.
         Err(e) if target.permissions.is_none() || is_local_name_refused(&e) => {
             tracing::warn!(?e, part = %part.display(), "no temporary file, downloading in place");
-            return download_in_place(source, target, reporter, track).await;
+            return download_in_place(source, ranges, target, reporter, track).await;
         }
         // Any other reason (disk full, quota) would also break an in-place
         // write, but only after it had emptied the existing file.
@@ -3485,7 +3535,7 @@ async fn write_local_target<R: tokio::io::AsyncRead + Unpin>(
         path: part.clone(),
         is_finished: false,
     };
-    copy_remote_to_local(source, part_file, &part, reporter, track).await?;
+    copy_remote_to_local(source, ranges, part_file, &part, reporter, track).await?;
 
     if let Some(permissions) = target.permissions.clone() {
         if let Err(e) = tokio::fs::set_permissions(&part, permissions).await {
@@ -3513,6 +3563,7 @@ fn is_local_name_refused(error: &std::io::Error) -> bool {
 /// file, but never deletes it.
 async fn download_in_place<R: tokio::io::AsyncRead + Unpin>(
     remote_file: &mut R,
+    ranges: Vec<RemoteRange>,
     target: &LocalTarget,
     reporter: Option<&TransferReporter<'_>>,
     track: Option<&TransferTrack>,
@@ -3526,21 +3577,31 @@ async fn download_in_place<R: tokio::io::AsyncRead + Unpin>(
         path: target.path.clone(),
         is_finished: !is_new,
     };
-    copy_remote_to_local(remote_file, local_file, &target.path, reporter, track).await?;
+    copy_remote_to_local(remote_file, ranges, local_file, &target.path, reporter, track).await?;
     new_file_guard.is_finished = true;
     Ok(())
 }
 
-/// `path` is only for error messages.
+/// `path` is the file `local_file` has open; range copies open it again.
 async fn copy_remote_to_local<R: tokio::io::AsyncRead + Unpin>(
     remote_file: &mut R,
+    ranges: Vec<RemoteRange>,
     mut local_file: tokio::fs::File,
     path: &std::path::Path,
     reporter: Option<&TransferReporter<'_>>,
     track: Option<&TransferTrack>,
 ) -> anyhow::Result<()> {
+    use futures::stream::{self, StreamExt as _, TryStreamExt as _};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+    if !ranges.is_empty() {
+        let count = ranges.len();
+        return stream::iter(ranges)
+            .map(|(remote, range)| copy_range(remote, range, path, reporter, track))
+            .buffer_unordered(count)
+            .try_collect()
+            .await;
+    }
     let mut buf = vec![0u8; TRANSFER_CHUNK];
     loop {
         if track.map(|t| t.canceled()).unwrap_or(false) {
@@ -3559,6 +3620,54 @@ async fn copy_remote_to_local<R: tokio::io::AsyncRead + Unpin>(
         }
     }
     local_file
+        .flush()
+        .await
+        .map_err(|e| anyhow::anyhow!("flush {}: {e}", path.display()))?;
+    Ok(())
+}
+
+/// Copy `range` of `remote` to the same offsets of the local file at `path`.
+async fn copy_range(
+    mut remote: russh_sftp::client::fs::File,
+    range: std::ops::Range<u64>,
+    path: &std::path::Path,
+    reporter: Option<&TransferReporter<'_>>,
+    track: Option<&TransferTrack>,
+) -> anyhow::Result<()> {
+    use std::io::SeekFrom;
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
+
+    let mut local = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .await
+        .map_err(|e| anyhow::anyhow!("open {}: {e}", path.display()))?;
+    local
+        .seek(SeekFrom::Start(range.start))
+        .await
+        .map_err(|e| anyhow::anyhow!("seek {}: {e}", path.display()))?;
+    remote.seek(SeekFrom::Start(range.start)).await?;
+    let mut buf = vec![0u8; TRANSFER_CHUNK];
+    let mut left = range.end - range.start;
+    while left > 0 {
+        if track.map(|t| t.canceled()).unwrap_or(false) {
+            return Err(anyhow::Error::new(TransferCanceled));
+        }
+        let wanted = left.min(buf.len() as u64) as usize;
+        let n = remote.read(&mut buf[..wanted]).await?;
+        if n == 0 {
+            anyhow::bail!("the remote file got shorter during the download");
+        }
+        local
+            .write_all(&buf[..n])
+            .await
+            .map_err(|e| anyhow::anyhow!("write {}: {e}", path.display()))?;
+        if let Some(reporter) = reporter {
+            reporter.add(n as u64);
+        }
+        left -= n as u64;
+    }
+    local
         .flush()
         .await
         .map_err(|e| anyhow::anyhow!("flush {}: {e}", path.display()))?;
@@ -4835,7 +4944,22 @@ mod tests {
         track: Option<&TransferTrack>,
     ) -> anyhow::Result<()> {
         let target = local_write_target(local).await?;
-        write_local_target(source, &target, None, track).await
+        write_local_target(source, Vec::new(), &target, None, track).await
+    }
+
+    #[test]
+    fn split_ranges_cover_the_file_exactly() {
+        for len in [0, 1, 7, 8, 9, PARALLEL_DOWNLOAD_MIN + 3] {
+            let ranges = split_ranges(len, PARALLEL_DOWNLOAD_HANDLES);
+            let mut next = 0;
+            for range in &ranges {
+                assert_eq!(range.start, next);
+                assert!(!range.is_empty());
+                next = range.end;
+            }
+            assert_eq!(next, len);
+        }
+        assert_eq!(split_ranges(u64::MAX, 8).last().unwrap().end, u64::MAX);
     }
 
     #[tokio::test]
