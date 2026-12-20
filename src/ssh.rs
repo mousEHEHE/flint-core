@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 use crate::agent_forward::AgentEvent;
 use crate::connection::{is_loopback_bind, ForwardKind, ForwardSpec, ResolvedProxy};
 use crate::forward::{ForwardMsg, RunningForward};
-use crate::shell::{handle_shell_commands, ShellHandle};
+use crate::shell::{run_shell, ShellHandle};
 
 /// Max directory listings in flight at once for [`SftpHandle::read_dir_batch`].
 /// Overlapping them hides per-request latency without flooding the server.
@@ -27,6 +27,20 @@ const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Limit on handshake + auth. The clock pauses while a prompt waits on the user
 /// (see [`with_handshake_timeout`]).
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Seconds between keepalives on connections opened from now on; 0 turns them off.
+static KEEPALIVE_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(20);
+
+/// Keepalive for connections opened from now on; `None` turns it off.
+pub fn set_keepalive_interval(interval: Option<Duration>) {
+    let secs = interval.map_or(0, |interval| interval.as_secs());
+    KEEPALIVE_SECS.store(secs, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn keepalive_interval() -> Option<Duration> {
+    let secs = KEEPALIVE_SECS.load(std::sync::atomic::Ordering::Relaxed);
+    (secs > 0).then(|| Duration::from_secs(secs))
+}
 
 /// Limit on a `tcpip-forward` / `cancel-tcpip-forward` request. Both block the
 /// [`run_connection`] select loop, so a server that never answers must not hang it.
@@ -1645,17 +1659,19 @@ async fn open_shell_channel(
     let (cmd_tx, cmd_rx) = async_channel::bounded(64);
     let (event_tx, event_rx) = async_channel::bounded(64);
     let (visible_tx, visible_rx) = tokio::sync::watch::channel(true);
+    let signals = Arc::<crate::shell::ShellSignals>::default();
 
-    tokio::task::spawn_local(handle_shell_commands(
+    tokio::task::spawn_local(run_shell(
         crate::shell::ShellLink::Ssh(channel),
         rows,
         cols,
         cmd_rx,
         event_tx,
         visible_rx,
+        signals.clone(),
     ));
 
-    Ok(ShellHandle::new(cmd_tx, event_rx, visible_tx))
+    Ok(ShellHandle::new(cmd_tx, event_rx, visible_tx, signals))
 }
 
 async fn open_exec_channel(
@@ -2569,7 +2585,7 @@ where
     // Keepalive finds a dead link in about 2 min, so a short stall does not kill
     // the session. No inactivity timeout: it would close healthy idle sessions.
     let config = Arc::new(client::Config {
-        keepalive_interval: Some(Duration::from_secs(20)),
+        keepalive_interval: keepalive_interval(),
         keepalive_max: 6,
         inactivity_timeout: None,
         ..Default::default()

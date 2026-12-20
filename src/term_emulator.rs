@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event, EventListener};
@@ -8,15 +9,29 @@ use alacritty_terminal::selection::{
 };
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{ClipboardType, Config, Term, TermMode};
-use alacritty_terminal::vte::ansi::{ClearMode, Color, CursorShape, Handler, Processor};
-
-use crate::shell::{
-    GridPoint, GridSelectionRange, MouseModeFlags, ScrollTarget, SelectionSide, SelectionType,
-    SnapshotCell, SnapshotColor, TermSnapshot,
+use alacritty_terminal::vte::ansi::{
+    ClearMode, Color, CursorShape, CursorStyle, Handler, Processor,
 };
 
-/// Rows of scrollback kept per session.
-const SCROLLBACK_LINES: usize = 10_000;
+use crate::shell::{
+    AppCursorShape, GridPoint, GridSelectionRange, MouseModeFlags, ScrollTarget, SelectionSide,
+    SelectionType, SnapshotCell, SnapshotColor, TermSnapshot,
+};
+
+/// Rows of scrollback kept per session, read when a terminal starts.
+static SCROLLBACK_LINES: AtomicUsize = AtomicUsize::new(10_000);
+
+/// Rows of scrollback for terminals opened from now on.
+pub fn set_scrollback_lines(lines: usize) {
+    SCROLLBACK_LINES.store(lines.max(1), Ordering::Relaxed);
+}
+
+/// The default cursor style, never one an app can ask for: while the term
+/// reports it, no app has asked and the user's own shape applies.
+const NO_APP_CURSOR: CursorStyle = CursorStyle {
+    shape: CursorShape::HollowBlock,
+    blinking: false,
+};
 
 /// Collects the emulator's answers to terminal queries (cursor position, device
 /// attributes) for the server. vim and tmux ask at startup and wait for them.
@@ -25,6 +40,7 @@ const SCROLLBACK_LINES: usize = 10_000;
 struct ReplyCollector {
     replies: Arc<Mutex<Vec<u8>>>,
     copied: Arc<Mutex<Option<String>>>,
+    bells: Arc<AtomicU64>,
 }
 
 impl EventListener for ReplyCollector {
@@ -40,6 +56,9 @@ impl EventListener for ReplyCollector {
                     *copied = Some(text);
                 }
             }
+            Event::Bell => {
+                self.bells.fetch_add(1, Ordering::Relaxed);
+            }
             _ => {}
         }
     }
@@ -54,6 +73,7 @@ pub struct TermEmulator {
     /// The match the user last stepped to, in absolute buffer coordinates. Painted
     /// apart from the others; next/prev continue from it.
     current_match: Option<GridSelectionRange>,
+    scrollback_lines: usize,
 }
 
 struct SimpleDims {
@@ -88,8 +108,10 @@ impl Dimensions for SimpleDims {
 impl TermEmulator {
     pub fn new(rows: u16, cols: u16) -> Self {
         let dims = SimpleDims::clamped(rows, cols);
+        let scrollback_lines = SCROLLBACK_LINES.load(Ordering::Relaxed);
         let config = Config {
-            scrolling_history: SCROLLBACK_LINES,
+            scrolling_history: scrollback_lines,
+            default_cursor_style: NO_APP_CURSOR,
             ..Config::default()
         };
         let replies = ReplyCollector::default();
@@ -101,7 +123,23 @@ impl TermEmulator {
             replies,
             search: String::new(),
             current_match: None,
+            scrollback_lines,
         }
+    }
+
+    /// The cursor shape the app asked for (DECSCUSR); `None` when it did not or reset it.
+    pub fn app_cursor_shape(&self) -> Option<AppCursorShape> {
+        match self.term.cursor_style().shape {
+            CursorShape::Block => Some(AppCursorShape::Block),
+            CursorShape::Beam => Some(AppCursorShape::Bar),
+            CursorShape::Underline => Some(AppCursorShape::Underline),
+            CursorShape::HollowBlock | CursorShape::Hidden => None,
+        }
+    }
+
+    /// How many times the bell rang since the terminal started.
+    pub fn bell_count(&self) -> u64 {
+        self.replies.bells.load(Ordering::Relaxed)
     }
 
     pub fn advance(&mut self, bytes: &[u8]) {
@@ -139,7 +177,7 @@ impl TermEmulator {
         if scrolled == 0 {
             return;
         }
-        if history_now >= SCROLLBACK_LINES {
+        if history_now >= self.scrollback_lines {
             self.current_match = None;
             return;
         }
@@ -606,6 +644,25 @@ mod tests {
             emulator.advance(b"\r\n");
         }
         emulator
+    }
+
+    #[test]
+    fn app_cursor_shape_and_bells_are_reported() {
+        let mut emulator = TermEmulator::new(4, 20);
+        assert_eq!(emulator.app_cursor_shape(), None);
+        emulator.advance(b"\x1b[6 q");
+        assert_eq!(emulator.app_cursor_shape(), Some(AppCursorShape::Bar));
+        emulator.advance(b"\x1b[3 q");
+        assert_eq!(emulator.app_cursor_shape(), Some(AppCursorShape::Underline));
+        emulator.advance(b"\x1b[0 q");
+        assert_eq!(emulator.app_cursor_shape(), None);
+        // Blinking alone leaves the shape to the user.
+        emulator.advance(b"\x1b[?12h");
+        assert_eq!(emulator.app_cursor_shape(), None);
+
+        assert_eq!(emulator.bell_count(), 0);
+        emulator.advance(b"\x07ok\x07");
+        assert_eq!(emulator.bell_count(), 2);
     }
 
     #[test]

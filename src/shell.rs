@@ -1,7 +1,8 @@
 use async_channel::{Receiver, Sender};
 use russh::Channel;
 use russh::ChannelMsg;
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use tokio::sync::{oneshot, watch};
@@ -76,11 +77,42 @@ pub enum ScrollTarget {
     Bottom,
 }
 
+/// A cursor shape an app asked for with DECSCUSR.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AppCursorShape {
+    Block,
+    Bar,
+    Underline,
+}
+
+/// Cursor shape and bell count, read beside the snapshots. Kept out of
+/// `TermSnapshot` and `ShellEvent` so front ends that build or match those
+/// need no change.
+#[derive(Default)]
+pub(crate) struct ShellSignals {
+    cursor_shape: AtomicU8,
+    bells: AtomicU64,
+}
+
+impl ShellSignals {
+    fn store_from(&self, emulator: &TermEmulator) {
+        let shape = match emulator.app_cursor_shape() {
+            None => 0,
+            Some(AppCursorShape::Block) => 1,
+            Some(AppCursorShape::Bar) => 2,
+            Some(AppCursorShape::Underline) => 3,
+        };
+        self.cursor_shape.store(shape, Ordering::Relaxed);
+        self.bells.store(emulator.bell_count(), Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone)]
 pub struct ShellHandle {
     cmd_tx: Sender<ShellCmd>,
     event_rx: Receiver<ShellEvent>,
     is_visible_tx: watch::Sender<bool>,
+    signals: Arc<ShellSignals>,
 }
 
 impl ShellHandle {
@@ -88,12 +120,29 @@ impl ShellHandle {
         cmd_tx: Sender<ShellCmd>,
         event_rx: Receiver<ShellEvent>,
         is_visible_tx: watch::Sender<bool>,
+        signals: Arc<ShellSignals>,
     ) -> Self {
         Self {
             cmd_tx,
             event_rx,
             is_visible_tx,
+            signals,
         }
+    }
+
+    /// The cursor shape the app asked for; `None` leaves it to the user's setting.
+    pub fn app_cursor_shape(&self) -> Option<AppCursorShape> {
+        match self.signals.cursor_shape.load(Ordering::Relaxed) {
+            1 => Some(AppCursorShape::Block),
+            2 => Some(AppCursorShape::Bar),
+            3 => Some(AppCursorShape::Underline),
+            _ => None,
+        }
+    }
+
+    /// How many times the bell rang. Read it after a snapshot or `HiddenOutput`.
+    pub fn bell_count(&self) -> u64 {
+        self.signals.bells.load(Ordering::Relaxed)
     }
 
     /// A hidden tab stops copying the screen, like a hidden window, and gets
@@ -407,12 +456,33 @@ impl ShellLink {
 }
 
 pub async fn handle_shell_commands(
+    link: ShellLink,
+    initial_rows: u16,
+    initial_cols: u16,
+    cmd_rx: Receiver<ShellCmd>,
+    event_tx: Sender<ShellEvent>,
+    tab_visibility: watch::Receiver<bool>,
+) {
+    run_shell(
+        link,
+        initial_rows,
+        initial_cols,
+        cmd_rx,
+        event_tx,
+        tab_visibility,
+        Arc::default(),
+    )
+    .await
+}
+
+pub(crate) async fn run_shell(
     mut link: ShellLink,
     initial_rows: u16,
     initial_cols: u16,
     cmd_rx: Receiver<ShellCmd>,
     event_tx: Sender<ShellEvent>,
     mut tab_visibility: watch::Receiver<bool>,
+    signals: Arc<ShellSignals>,
 ) {
     let mut emulator = TermEmulator::new(initial_rows, initial_cols);
     let mut window_visibility = IS_WINDOW_VISIBLE.subscribe();
@@ -525,6 +595,7 @@ pub async fn handle_shell_commands(
                 match event {
                     LinkEvent::Output(data) => {
                         emulator.advance(data.as_ref());
+                        signals.store_from(&emulator);
                         let replies = emulator.take_replies();
                         if !replies.is_empty() {
                             if let Err(e) = link.send(replies.as_slice()).await {

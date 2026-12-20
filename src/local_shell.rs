@@ -30,6 +30,8 @@ fn open_with_shell(
     let (cmd_tx, cmd_rx) = async_channel::bounded(64);
     let (event_tx, event_rx) = async_channel::bounded(64);
     let (visible_tx, visible_rx) = tokio::sync::watch::channel(true);
+    let signals = std::sync::Arc::<crate::shell::ShellSignals>::default();
+    let worker_signals = signals.clone();
     std::thread::Builder::new()
         .name("local-shell".into())
         .spawn(move || {
@@ -55,19 +57,20 @@ fn open_with_shell(
                         return;
                     }
                 };
-                crate::shell::handle_shell_commands(
+                crate::shell::run_shell(
                     crate::shell::ShellLink::Local(link),
                     rows,
                     cols,
                     cmd_rx,
                     event_tx,
                     visible_rx,
+                    worker_signals,
                 )
                 .await;
             });
         })?;
     tracing::info!(rows, cols, "local shell opened");
-    Ok(ShellHandle::new(cmd_tx, event_rx, visible_tx))
+    Ok(ShellHandle::new(cmd_tx, event_rx, visible_tx, signals))
 }
 
 // shortcut: ConPTY is not wired up yet; alacritty_terminal::tty has it for Windows.
