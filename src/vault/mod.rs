@@ -11,8 +11,8 @@ pub use error::VaultError;
 pub use format::{
     resolve_jump_chain, resolve_proxy, ssh_command, AuthMethod, Group, HostSnippet, PortForward,
     ProxyAuth, ProxyChoice, ProxyDef, ProxyDefSummary, ProxyKind, ProxyMode, ProxyRouting,
-    ServerEntry, ServerEntrySummary, Snippet, SnippetBody, SnippetUsage, SshKey, SshKeySummary,
-    Tag, MAX_JUMP_HOSTS,
+    ServerEntry, ServerEntrySummary, SettingsState, SidebarLayout, Snippet, SnippetBody,
+    SnippetUsage, SshKey, SshKeySummary, Tag, MAX_JUMP_HOSTS,
 };
 pub use recovery::RecoveryPhrase;
 
@@ -333,6 +333,8 @@ impl VaultManager {
             signed_out: None,
             team_pins: Vec::new(),
             joins: Vec::new(),
+            sidebar: Default::default(),
+            settings: None,
         };
         let enc_payload = Self::encrypt_payload(dek, &payload)?;
 
@@ -746,6 +748,7 @@ impl VaultManager {
         if self.payload.entries.len() == before {
             return Err(VaultError::EntryNotFound(id));
         }
+        self.payload.sidebar.forget(id);
         for entry in &mut self.payload.entries {
             if entry.jump_host == Some(id) {
                 tracing::info!(host = %entry.label, "jump host deleted, host now connects directly");
@@ -1094,6 +1097,51 @@ impl VaultManager {
     pub fn set_proxy_routing(&mut self, routing: ProxyRouting) -> Result<(), VaultError> {
         self.payload.proxy_routing = routing;
         self.save()
+    }
+
+    pub fn sidebar_layout(&self) -> Option<&SidebarLayout> {
+        self.payload.sidebar.layout.as_ref()
+    }
+
+    pub fn set_sidebar_layout(&mut self, layout: SidebarLayout) {
+        if self.sidebar_layout() == Some(&layout) {
+            return;
+        }
+        self.payload.sidebar.layout = Some(layout);
+        self.payload.sidebar.updated_at = unix_now() as i64;
+        self.save_later();
+    }
+
+    /// The layout this device had before it synced it. Keeps `updated_at` at 0, so a real edit
+    /// on any device wins over it.
+    pub fn seed_sidebar_layout(&mut self, layout: SidebarLayout) {
+        if self.sidebar_layout().is_some() {
+            return;
+        }
+        self.payload.sidebar.layout = Some(layout);
+        self.save_later();
+    }
+
+    pub fn synced_settings(&self) -> Option<&SettingsState> {
+        self.payload.settings.as_ref()
+    }
+
+    pub fn set_synced_settings(&mut self, settings: SettingsState) {
+        if self.synced_settings() == Some(&settings) {
+            return;
+        }
+        self.payload.settings = Some(settings);
+        self.save_later();
+    }
+
+    /// The settings this device had before any were synced. Only fills an empty slot, so it
+    /// never replaces another device's upload.
+    pub fn seed_synced_settings(&mut self, settings: SettingsState) {
+        if self.synced_settings().is_some() {
+            return;
+        }
+        self.payload.settings = Some(settings);
+        self.save_later();
     }
 
     pub fn set_entry_proxy_choice(

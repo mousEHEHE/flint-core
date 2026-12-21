@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use uuid::Uuid;
 
@@ -82,6 +83,62 @@ pub struct VaultPayload {
     /// Invites used and not accepted yet.
     #[serde(default)]
     pub joins: Vec<crate::vault::sync::PendingJoin>,
+    #[serde(default)]
+    pub sidebar: SidebarState,
+    /// `None` until some device uploads its settings.
+    #[serde(default)]
+    pub settings: Option<SettingsState>,
+}
+
+/// The app settings that follow the user across devices, synced with the personal vault.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SettingsState {
+    /// The portable settings as JSON; the app owns the format, so core does not parse it.
+    pub json: String,
+    /// New per edit, so a device can remember which one it applied or turned down.
+    pub version: Uuid,
+    /// Unix seconds of the edit; 0 = uploaded on first run before any edit, loses to anything.
+    pub updated_at: i64,
+    /// The device that made the edit, so it never offers its own edit back.
+    pub device_id: Uuid,
+    pub device_name: String,
+    /// Shortcuts are spelled per OS, so they only apply on the same one.
+    pub os: String,
+}
+
+/// What the sidebar shows, synced with the personal vault.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SidebarState {
+    /// `None` until set on some device: each device keeps its own until then.
+    #[serde(default)]
+    pub layout: Option<SidebarLayout>,
+    /// Unix seconds of the last layout edit; 0 = carried over from before sync, loses to any edit.
+    #[serde(default)]
+    pub updated_at: i64,
+    /// Last opened time per host, merged by newest so opens on two devices both count.
+    #[serde(default)]
+    pub recent: BTreeMap<Uuid, i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SidebarLayout {
+    /// Pin order.
+    pub pinned: Vec<Uuid>,
+    pub is_pinned_shown: bool,
+    pub is_recent_shown: bool,
+    pub is_groups_shown: bool,
+    pub recent_limit: u32,
+}
+
+impl SidebarState {
+    /// A deleted host leaves the sidebar too. Not a layout edit, so `updated_at` stays.
+    pub(crate) fn forget(&mut self, id: Uuid) {
+        if let Some(layout) = &mut self.layout {
+            layout.pinned.retain(|pinned| *pinned != id);
+        }
+        self.recent.remove(&id);
+    }
 }
 
 /// A host folder, for visual grouping only.
@@ -865,6 +922,42 @@ mod tests {
         let loaded: VaultPayload = ciborium::from_reader(&buf[..]).unwrap();
         assert_eq!(loaded.entries.len(), 1);
         assert!(loaded.entries[0].forwards.is_empty());
+        assert_eq!(loaded.sidebar, SidebarState::default());
+        assert!(loaded.settings.is_none());
+    }
+
+    #[test]
+    fn settings_from_an_older_build_read_without_their_new_fields() {
+        #[derive(Serialize)]
+        struct OldSettings {
+            json: String,
+            updated_at: i64,
+        }
+        let mut bytes = Vec::new();
+        let old = OldSettings {
+            json: "{}".into(),
+            updated_at: 7,
+        };
+        ciborium::into_writer(&old, &mut bytes).unwrap();
+        let settings: SettingsState = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(settings.json, "{}");
+        assert_eq!(settings.updated_at, 7);
+        assert!(settings.version.is_nil());
+        assert!(settings.os.is_empty());
+    }
+
+    #[test]
+    fn a_sidebar_from_an_older_build_reads_without_its_new_fields() {
+        #[derive(Serialize)]
+        struct OldSidebar {
+            updated_at: i64,
+        }
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&OldSidebar { updated_at: 7 }, &mut bytes).unwrap();
+        let sidebar: SidebarState = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(sidebar.updated_at, 7);
+        assert!(sidebar.layout.is_none());
+        assert!(sidebar.recent.is_empty());
     }
 
     #[test]

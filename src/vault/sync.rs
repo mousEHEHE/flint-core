@@ -10,8 +10,8 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::format::{
-    AeadBlob, Group, KdfParams, ProxyDef, ProxyRouting, ServerEntry, Snippet, SshKey, Tag,
-    VaultPayload,
+    AeadBlob, Group, KdfParams, ProxyDef, ProxyRouting, ServerEntry, SettingsState, SidebarState,
+    Snippet, SshKey, Tag, VaultPayload,
 };
 use super::{crypto, AuthMethod, NewVaultKeys, VaultError, VaultManager};
 
@@ -27,6 +27,13 @@ const COPY_ID_PURPOSE: &str = "flint personal copy id v1";
 
 /// The proxy rule has no id of its own, so it syncs under this one.
 const PROXY_ROUTING_ID: Uuid = Uuid::from_u128(0x666c696e_7470_4000_8000_726f7574696e);
+/// The same for the sidebar.
+const SIDEBAR_ID: Uuid = Uuid::from_u128(0x666c696e_7473_4000_8000_736964656261);
+/// The same for the app settings.
+const SETTINGS_ID: Uuid = Uuid::from_u128(0x666c696e_7473_4000_8000_73657474696e);
+// shortcut: the newest 200 opens keep the sidebar record well under the 64 KiB item limit;
+// raise it if someone keeps more than 200 hosts in recent use.
+const MAX_SYNCED_RECENT: usize = 200;
 
 /// Name shown for an unnamed team vault: the one made with the team.
 pub const UNNAMED_VAULT: &str = "General";
@@ -232,6 +239,8 @@ enum Record {
     Tag(Tag),
     Proxy(ProxyDef),
     ProxyRouting(ProxyRouting),
+    Sidebar(SidebarState),
+    Settings(SettingsState),
     Team(TeamPin),
     Join(PendingJoin),
     /// The marker a deleted item carries. The server refuses an empty blob.
@@ -252,6 +261,8 @@ impl Record {
             Record::Tag(_) => "tag",
             Record::Proxy(_) => "proxy",
             Record::ProxyRouting(_) => "proxy routing",
+            Record::Sidebar(_) => "sidebar",
+            Record::Settings(_) => "settings",
             Record::Team(_) => "team",
             Record::Join(_) => "join",
             Record::Deleted => "deleted",
@@ -297,19 +308,25 @@ impl Record {
             Record::Tag(tag) => Some(tag.id),
             Record::Proxy(proxy) => Some(proxy.id),
             Record::ProxyRouting(_) => Some(PROXY_ROUTING_ID),
+            Record::Sidebar(_) => Some(SIDEBAR_ID),
+            Record::Settings(_) => Some(SETTINGS_ID),
             Record::Team(pin) => Some(pin.team_id),
             Record::Join(join) => Some(join.id),
             Record::Deleted => None,
         }
     }
 
-    /// Whether a local edit beats the server's version. Only hosts, snippets and keys
+    /// Whether a local edit beats the server's version. Only hosts, snippets, keys and settings
     /// have an edit time; otherwise the server wins.
     fn is_newer_than(&self, server: &Record) -> bool {
         match (self, server) {
             (Record::Entry(mine), Record::Entry(theirs)) => mine.updated_at > theirs.updated_at,
             (Record::Snippet(mine), Record::Snippet(theirs)) => mine.updated_at > theirs.updated_at,
             (Record::Key(mine), Record::Key(theirs)) => mine.updated_at > theirs.updated_at,
+            // Settings are one whole: merging two devices' themes field by field would mix them.
+            (Record::Settings(mine), Record::Settings(theirs)) => {
+                mine.updated_at > theirs.updated_at
+            }
             // A pin only ever moves forward along the team's roster chain.
             (Record::Team(mine), Record::Team(theirs)) => mine.seq > theirs.seq,
             _ => false,
@@ -376,6 +393,12 @@ impl VaultPayload {
                 Record::ProxyRouting(self.proxy_routing.clone()),
             );
         }
+        if let Some(sidebar) = self.sidebar_record() {
+            records.insert(SIDEBAR_ID, sidebar);
+        }
+        if let Some(settings) = &self.settings {
+            records.insert(SETTINGS_ID, Record::Settings(settings.clone()));
+        }
         for pin in &self.team_pins {
             records.insert(pin.team_id, Record::Team(pin.clone()));
         }
@@ -399,6 +422,12 @@ impl VaultPayload {
             return self
                 .has_proxy_rule()
                 .then(|| Record::ProxyRouting(self.proxy_routing.clone()));
+        }
+        if id == SIDEBAR_ID {
+            return self.sidebar_record();
+        }
+        if id == SETTINGS_ID {
+            return self.settings.clone().map(Record::Settings);
         }
         if let Some(entry) = self.entries.iter().find(|e| e.id == id) {
             return Some(shared_entry(entry));
@@ -516,11 +545,28 @@ impl VaultPayload {
         is_known || !is_untouched
     }
 
+    /// The sidebar with the opens of every host. Only an item once there is something in it,
+    /// so a vault from before sidebar sync sends its recents, and a new device sends nothing.
+    fn sidebar_record(&self) -> Option<Record> {
+        let mut sidebar = self.sidebar.clone();
+        for entry in &self.entries {
+            if let Some(opened_at) = entry.last_opened_at {
+                let recent = sidebar.recent.entry(entry.id).or_default();
+                *recent = (*recent).max(opened_at);
+            }
+        }
+        sidebar.recent = newest_opens(sidebar.recent);
+        let is_empty = sidebar.layout.is_none() && sidebar.recent.is_empty();
+        (!is_empty).then_some(Record::Sidebar(sidebar))
+    }
+
     fn put_record(&mut self, record: Record) {
         match record {
             Record::Entry(mut entry) => {
+                // A recent may arrive before its host.
+                entry.last_opened_at = self.sidebar.recent.get(&entry.id).copied();
                 if let Some(mine) = self.entries.iter().find(|e| e.id == entry.id) {
-                    entry.last_opened_at = mine.last_opened_at;
+                    entry.last_opened_at = entry.last_opened_at.max(mine.last_opened_at);
                     entry.last_remote_dir = mine.last_remote_dir.clone();
                     entry.last_local_dir = mine.last_local_dir.clone();
                 }
@@ -537,6 +583,14 @@ impl VaultPayload {
             Record::Tag(tag) => upsert(&mut self.tags, tag, |t| t.id),
             Record::Proxy(proxy) => upsert(&mut self.proxies, proxy, |p| p.id),
             Record::ProxyRouting(rule) => self.proxy_routing = rule,
+            Record::Sidebar(sidebar) => {
+                for entry in &mut self.entries {
+                    let opened_at = sidebar.recent.get(&entry.id).copied();
+                    entry.last_opened_at = entry.last_opened_at.max(opened_at);
+                }
+                self.sidebar = sidebar;
+            }
+            Record::Settings(settings) => self.settings = Some(settings),
             Record::Team(pin) => upsert(&mut self.team_pins, pin, |p| p.team_id),
             Record::Join(join) => upsert(&mut self.joins, join, |j| j.id),
             Record::Deleted => {}
@@ -548,6 +602,15 @@ impl VaultPayload {
             self.proxy_routing = ProxyRouting::default();
             return;
         }
+        if id == SIDEBAR_ID {
+            self.sidebar = SidebarState::default();
+            return;
+        }
+        if id == SETTINGS_ID {
+            self.settings = None;
+            return;
+        }
+        self.sidebar.forget(id);
         self.entries.retain(|e| e.id != id);
         self.snippets.retain(|s| s.id != id);
         self.keys.retain(|k| k.id != id);
@@ -638,6 +701,45 @@ pub fn reseal_item(
     });
     let is_deleted = is_deleted || matches!(record, Record::Deleted);
     (record.seal(&new_item_key, id), is_deleted)
+}
+
+/// Both devices' changes to the sidebar: the later layout edit, and every host's newest open.
+fn merge_sidebar(mine: &SidebarState, theirs: &SidebarState) -> SidebarState {
+    let (winner, other) = if mine.updated_at > theirs.updated_at {
+        (mine, theirs)
+    } else {
+        (theirs, mine)
+    };
+    let mut layout = winner.layout.clone().or_else(|| other.layout.clone());
+    // Both carried over from before sync: keep the pins of both devices.
+    let is_carried_over = mine.updated_at == 0 && theirs.updated_at == 0;
+    if let (true, Some(layout), Some(my_layout)) = (is_carried_over, &mut layout, &mine.layout) {
+        for id in &my_layout.pinned {
+            if !layout.pinned.contains(id) {
+                layout.pinned.push(*id);
+            }
+        }
+    }
+    let mut recent = theirs.recent.clone();
+    for (id, opened_at) in &mine.recent {
+        let newest = recent.entry(*id).or_default();
+        *newest = (*newest).max(*opened_at);
+    }
+    SidebarState {
+        layout,
+        updated_at: winner.updated_at,
+        recent: newest_opens(recent),
+    }
+}
+
+fn newest_opens(recent: BTreeMap<Uuid, i64>) -> BTreeMap<Uuid, i64> {
+    if recent.len() <= MAX_SYNCED_RECENT {
+        return recent;
+    }
+    let mut by_time: Vec<(Uuid, i64)> = recent.into_iter().collect();
+    by_time.sort_by_key(|(id, opened_at)| (std::cmp::Reverse(*opened_at), *id));
+    by_time.truncate(MAX_SYNCED_RECENT);
+    by_time.into_iter().collect()
 }
 
 fn shared_entry(entry: &ServerEntry) -> Record {
@@ -960,7 +1062,12 @@ impl VaultManager {
             && !item.is_deleted
             && !ledger.items.contains_key(&item.id)
             && home != scope
-            && self.payload.record(item.id).is_some()
+            // Only hosts and keys move. Waiting on anything else, as the sidebar, would let a
+            // member's item stop the vault's cursor for good.
+            && matches!(
+                self.payload.record(item.id),
+                Some(Record::Entry(_) | Record::Key(_))
+            )
     }
 
     fn put_back(&mut self, vault_id: Uuid, ledger: Ledger) {
@@ -1044,6 +1151,16 @@ impl VaultManager {
             if let Some(state) = &mut self.payload.sync {
                 state.shared.remove(&item.id);
             }
+            // The sidebar is still made from the hosts opened here: sent on top of the deletion.
+            if self.payload.record(item.id).is_some() {
+                ledger.items.insert(
+                    item.id,
+                    SyncedItem {
+                        rev: item.rev,
+                        hash: [0; 32],
+                    },
+                );
+            }
             return mine.is_some();
         }
 
@@ -1065,6 +1182,23 @@ impl VaultManager {
             return false;
         }
         let is_edited_here = mine.as_ref().map(Record::hash) != known_hash;
+        if let (true, Some(Record::Sidebar(my_sidebar)), Record::Sidebar(their_sidebar)) =
+            (is_edited_here, &mine, &theirs)
+        {
+            let merged = Record::Sidebar(merge_sidebar(my_sidebar, their_sidebar));
+            // Not all in theirs: keep the merge, and the next round sends it on top.
+            if merged.hash() != theirs.hash() {
+                self.payload.put_record(merged);
+                ledger.items.insert(
+                    item.id,
+                    SyncedItem {
+                        rev: item.rev,
+                        hash: theirs.hash(),
+                    },
+                );
+                return true;
+            }
+        }
         let keeps_mine = mine
             .as_ref()
             .is_some_and(|mine| is_edited_here && mine.is_newer_than(&theirs));
@@ -1718,7 +1852,7 @@ mod tests {
     use secrecy::SecretString;
 
     use super::*;
-    use crate::vault::RecoveryPhrase;
+    use crate::vault::{RecoveryPhrase, SidebarLayout};
 
     fn fast_kdf() -> KdfParams {
         KdfParams {
@@ -2899,7 +3033,9 @@ mod tests {
         server.sync(&mut second);
 
         second.touch_entry_opened(web.id).unwrap();
-        assert!(!second.has_unsynced_changes());
+        // Only the sidebar's recents go out, not the host.
+        let changes = &second.begin_sync()[0].changes;
+        assert!(changes.iter().all(|change| change.id == SIDEBAR_ID));
 
         first
             .update_entry(ServerEntry {
@@ -3527,5 +3663,437 @@ JVQYXRijgS2+lOHD3S41AAAAAAECAwQF
             fast_kdf(),
         )
         .unwrap();
+    }
+
+    fn layout(pinned: &[Uuid]) -> SidebarLayout {
+        SidebarLayout {
+            pinned: pinned.to_vec(),
+            is_pinned_shown: true,
+            is_recent_shown: true,
+            is_groups_shown: true,
+            recent_limit: 6,
+        }
+    }
+
+    fn sidebar(
+        layout: Option<SidebarLayout>,
+        updated_at: i64,
+        recent: &[(Uuid, i64)],
+    ) -> SidebarState {
+        SidebarState {
+            layout,
+            updated_at,
+            recent: recent.iter().copied().collect(),
+        }
+    }
+
+    #[test]
+    fn the_later_sidebar_layout_wins_and_every_open_is_kept() {
+        let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mine = sidebar(Some(layout(&[a])), 5, &[(a, 10), (b, 30)]);
+        let theirs = sidebar(Some(layout(&[b])), 9, &[(b, 20), (c, 40)]);
+
+        let merged = merge_sidebar(&mine, &theirs);
+        assert_eq!(merged.layout, Some(layout(&[b])));
+        assert_eq!(merged.updated_at, 9);
+        assert_eq!(
+            merged.recent,
+            [(a, 10), (b, 30), (c, 40)].into_iter().collect()
+        );
+
+        let merged = merge_sidebar(&theirs, &mine);
+        assert_eq!(merged.layout, Some(layout(&[b])));
+    }
+
+    #[test]
+    fn a_sidebar_without_a_layout_takes_the_other_one() {
+        let a = Uuid::new_v4();
+        let mine = sidebar(Some(layout(&[a])), 0, &[]);
+        let theirs = sidebar(None, 0, &[(a, 1)]);
+        assert_eq!(merge_sidebar(&mine, &theirs).layout, Some(layout(&[a])));
+        assert_eq!(merge_sidebar(&theirs, &mine).layout, Some(layout(&[a])));
+    }
+
+    #[test]
+    fn two_layouts_from_before_sync_keep_the_pins_of_both() {
+        let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mine = sidebar(Some(layout(&[a, b])), 0, &[]);
+        let theirs = sidebar(Some(layout(&[c, a])), 0, &[]);
+        assert_eq!(
+            merge_sidebar(&mine, &theirs).layout,
+            Some(layout(&[c, a, b]))
+        );
+        // An edit since is not a carried-over layout: it wins whole.
+        let edited = sidebar(Some(layout(&[c])), 3, &[]);
+        assert_eq!(merge_sidebar(&mine, &edited).layout, Some(layout(&[c])));
+    }
+
+    #[test]
+    fn only_the_newest_opens_are_synced() {
+        let recent: BTreeMap<Uuid, i64> = (0..MAX_SYNCED_RECENT as i64 + 5)
+            .map(|at| (Uuid::new_v4(), at))
+            .collect();
+        let kept = newest_opens(recent);
+        assert_eq!(kept.len(), MAX_SYNCED_RECENT);
+        assert!(kept.values().all(|at| *at >= 5));
+    }
+
+    /// Two devices with `web` and `db` synced to both.
+    fn two_devices_with_hosts(
+        dir: &tempfile::TempDir,
+    ) -> (
+        VaultManager,
+        VaultManager,
+        FakeServer,
+        ServerEntry,
+        ServerEntry,
+    ) {
+        let mut first = synced_vault(dir, "first.bin");
+        let mut second = second_device(dir, &first);
+        let mut server = FakeServer::default();
+        let (web, db) = (host("web"), host("db"));
+        first.add_entry(web.clone()).unwrap();
+        first.add_entry(db.clone()).unwrap();
+        server.sync(&mut first);
+        server.sync(&mut second);
+        (first, second, server, web, db)
+    }
+
+    #[test]
+    fn a_new_device_sends_no_sidebar() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second, ..) = two_devices_with_hosts(&dir);
+        assert!(first.payload.record(SIDEBAR_ID).is_none());
+        assert!(!second.has_unsynced_changes());
+    }
+
+    #[test]
+    fn pins_and_their_order_reach_the_other_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut first, mut second, mut server, web, db) = two_devices_with_hosts(&dir);
+
+        first.set_sidebar_layout(layout(&[web.id, db.id]));
+        server.sync(&mut first);
+        server.sync(&mut second);
+        assert_eq!(second.sidebar_layout(), Some(&layout(&[web.id, db.id])));
+
+        second.set_sidebar_layout(layout(&[db.id]));
+        server.sync(&mut second);
+        server.sync(&mut first);
+        assert_eq!(first.sidebar_layout(), Some(&layout(&[db.id])));
+        assert!(!first.has_unsynced_changes());
+        assert!(!second.has_unsynced_changes());
+    }
+
+    #[test]
+    fn opens_on_two_devices_both_reach_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut first, mut second, mut server, web, db) = two_devices_with_hosts(&dir);
+
+        first.touch_entry_opened(web.id).unwrap();
+        server.sync(&mut first);
+        server.sync(&mut second);
+        assert!(second.get_entry(web.id).unwrap().last_opened_at.is_some());
+
+        second.touch_entry_opened(db.id).unwrap();
+        server.sync(&mut second);
+        server.sync(&mut first);
+        assert!(first.get_entry(db.id).unwrap().last_opened_at.is_some());
+        assert!(!first.has_unsynced_changes());
+        assert!(!second.has_unsynced_changes());
+    }
+
+    #[test]
+    fn sidebar_edits_made_on_two_devices_at_once_are_merged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut first, mut second, mut server, web, db) = two_devices_with_hosts(&dir);
+
+        first.set_sidebar_layout(layout(&[web.id]));
+        first.payload.sidebar.updated_at = 100;
+        first.touch_entry_opened(web.id).unwrap();
+        second.set_sidebar_layout(layout(&[db.id, web.id]));
+        second.payload.sidebar.updated_at = 200;
+        second.touch_entry_opened(db.id).unwrap();
+
+        server.sync(&mut first);
+        // A conflict: the pull brings the first device's sidebar, and the merge is kept.
+        assert_eq!(server.sync(&mut second), 1);
+        assert!(second.get_entry(web.id).unwrap().last_opened_at.is_some());
+        server.sync(&mut second);
+        server.sync(&mut first);
+
+        for vault in [&first, &second] {
+            assert_eq!(vault.sidebar_layout(), Some(&layout(&[db.id, web.id])));
+            assert!(vault.get_entry(web.id).unwrap().last_opened_at.is_some());
+            assert!(vault.get_entry(db.id).unwrap().last_opened_at.is_some());
+            assert!(!vault.has_unsynced_changes());
+        }
+    }
+
+    #[test]
+    fn layouts_seeded_on_two_devices_keep_the_pins_of_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut first, mut second, mut server, web, db) = two_devices_with_hosts(&dir);
+
+        first.seed_sidebar_layout(layout(&[web.id]));
+        second.seed_sidebar_layout(layout(&[db.id]));
+        server.sync(&mut first);
+        server.sync(&mut second);
+        server.sync(&mut second);
+        server.sync(&mut first);
+
+        for vault in [&first, &second] {
+            assert_eq!(vault.sidebar_layout(), Some(&layout(&[web.id, db.id])));
+            assert!(!vault.has_unsynced_changes());
+        }
+        // Seeding again changes nothing once there is a layout.
+        first.seed_sidebar_layout(layout(&[]));
+        assert_eq!(first.sidebar_layout(), Some(&layout(&[web.id, db.id])));
+    }
+
+    #[test]
+    fn a_vault_from_before_sidebar_sync_sends_its_recents() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = synced_vault(&dir, "first.bin");
+        let mut second = second_device(&dir, &first);
+        let mut server = FakeServer::default();
+        let web = ServerEntry {
+            last_opened_at: Some(42),
+            ..host("web")
+        };
+        first.payload.entries.push(web.clone());
+
+        server.sync(&mut first);
+        server.sync(&mut second);
+
+        assert_eq!(second.get_entry(web.id).unwrap().last_opened_at, Some(42));
+        assert!(!second.has_unsynced_changes());
+    }
+
+    #[test]
+    fn a_deleted_host_leaves_the_sidebar_on_both_devices() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut first, mut second, mut server, web, db) = two_devices_with_hosts(&dir);
+        first.set_sidebar_layout(layout(&[web.id, db.id]));
+        first.touch_entry_opened(web.id).unwrap();
+        let updated_at = first.payload.sidebar.updated_at;
+        server.sync(&mut first);
+        server.sync(&mut second);
+
+        second.delete_entry(web.id).unwrap();
+        assert_eq!(second.sidebar_layout(), Some(&layout(&[db.id])));
+        assert_eq!(second.payload.sidebar.updated_at, updated_at);
+        assert!(!second.payload.sidebar.recent.contains_key(&web.id));
+        server.sync(&mut second);
+        server.sync(&mut first);
+
+        assert_eq!(first.sidebar_layout(), Some(&layout(&[db.id])));
+        assert!(!first.payload.sidebar.recent.contains_key(&web.id));
+        server.sync(&mut first);
+        assert!(!first.has_unsynced_changes());
+        assert!(!second.has_unsynced_changes());
+    }
+
+    #[test]
+    fn the_sidebar_never_goes_into_a_team_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let TwoDevices {
+            mut first,
+            mut second,
+            mut servers_of,
+            general,
+            web,
+            ..
+        } = two_devices(&dir);
+
+        first.set_sidebar_layout(layout(&[web.id]));
+        first.touch_entry_opened(web.id).unwrap();
+        servers_of.sync(&mut first);
+        servers_of.sync(&mut second);
+
+        assert!(servers_of.0[&first.sync_state().unwrap().vault_id]
+            .items
+            .contains_key(&SIDEBAR_ID));
+        assert!(!servers_of.0[&general].items.contains_key(&SIDEBAR_ID));
+        assert!(!first
+            .payload
+            .records_in(Some(general))
+            .contains_key(&SIDEBAR_ID));
+        assert_eq!(second.sidebar_layout(), Some(&layout(&[web.id])));
+        assert_eq!(second.vault_of(web.id), Some(general));
+    }
+
+    #[test]
+    fn a_sidebar_item_in_a_team_vault_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let TwoDevices {
+            mut second,
+            mut servers_of,
+            general,
+            web,
+            ..
+        } = two_devices(&dir);
+        second.set_sidebar_layout(layout(&[]));
+        let planted = Record::Sidebar(sidebar(Some(layout(&[web.id])), i64::MAX, &[(web.id, 1)]));
+        let team_server = servers_of.0.get_mut(&general).unwrap();
+        team_server.latest_rev += 1;
+        team_server.items.insert(
+            SIDEBAR_ID,
+            PulledItem {
+                id: SIDEBAR_ID,
+                rev: team_server.latest_rev,
+                key_version: 1,
+                is_deleted: false,
+                blob: planted.seal(&second.item_key(Some(&[7; 32])), SIDEBAR_ID),
+            },
+        );
+
+        servers_of.sync(&mut second);
+
+        assert_eq!(second.sidebar_layout(), Some(&layout(&[])));
+        assert!(second.payload.sidebar.recent.is_empty());
+        assert_eq!(second.vault_of(SIDEBAR_ID), None);
+        // Not held back either, which would stop the team vault's cursor before it.
+        let job = second
+            .begin_sync()
+            .into_iter()
+            .find(|job| job.vault_id == general);
+        assert_eq!(job.unwrap().cursor, servers_of.0[&general].latest_rev);
+    }
+
+    fn settings(json: &str, updated_at: i64, device_id: Uuid) -> SettingsState {
+        SettingsState {
+            json: json.into(),
+            version: Uuid::new_v4(),
+            updated_at,
+            device_id,
+            device_name: "device".into(),
+            os: "macos".into(),
+        }
+    }
+
+    #[test]
+    fn the_later_settings_edit_wins_on_both_devices() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut first, mut second, mut server, ..) = two_devices_with_hosts(&dir);
+        assert!(first.payload.record(SETTINGS_ID).is_none());
+
+        let older = settings(r#"{"theme":"light"}"#, 100, Uuid::new_v4());
+        let newer = settings(r#"{"theme":"dark"}"#, 200, Uuid::new_v4());
+        first.set_synced_settings(older);
+        second.set_synced_settings(newer.clone());
+        server.sync(&mut first);
+        // A conflict: the second device's later edit is kept and sent on top.
+        server.sync(&mut second);
+        server.sync(&mut second);
+        server.sync(&mut first);
+
+        for vault in [&first, &second] {
+            assert_eq!(vault.synced_settings(), Some(&newer));
+            assert!(!vault.has_unsynced_changes());
+        }
+
+        // The other way round: the server's later edit beats an older local one.
+        let later = settings(r#"{"theme":"system"}"#, 300, Uuid::new_v4());
+        second.set_synced_settings(later.clone());
+        first.set_synced_settings(settings("{}", 250, Uuid::new_v4()));
+        server.sync(&mut second);
+        server.sync(&mut first);
+        assert_eq!(first.synced_settings(), Some(&later));
+    }
+
+    #[test]
+    fn seeded_settings_lose_to_an_edit_and_never_replace_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut first, mut second, mut server, ..) = two_devices_with_hosts(&dir);
+        let edited = settings(r#"{"theme":"dark"}"#, 5, Uuid::new_v4());
+        first.set_synced_settings(edited.clone());
+        second.seed_synced_settings(settings("{}", 0, Uuid::new_v4()));
+        server.sync(&mut first);
+        server.sync(&mut second);
+        assert_eq!(second.synced_settings(), Some(&edited));
+
+        second.seed_synced_settings(settings("{}", 0, Uuid::new_v4()));
+        assert_eq!(second.synced_settings(), Some(&edited));
+    }
+
+    #[test]
+    fn an_item_kind_from_a_newer_build_does_not_open() {
+        #[derive(Serialize)]
+        enum Future {
+            Wallpaper(String),
+        }
+        let id = Uuid::new_v4();
+        let key = [3; 32];
+        let mut cbor = Vec::new();
+        ciborium::into_writer(&Future::Wallpaper("x".into()), &mut cbor).unwrap();
+        let blob = [
+            &[ITEM_FORMAT][..],
+            &crypto::seal(&key, id.as_bytes(), &cbor).to_bytes(),
+        ]
+        .concat();
+        // `take_in` skips what does not open, as an older build does with settings.
+        assert!(Record::open(&key, id, &blob).is_none());
+    }
+
+    #[test]
+    fn settings_never_go_into_a_team_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let TwoDevices {
+            mut first,
+            mut second,
+            mut servers_of,
+            general,
+            ..
+        } = two_devices(&dir);
+
+        let state = settings(r#"{"theme":"dark"}"#, 1, Uuid::new_v4());
+        first.set_synced_settings(state.clone());
+        servers_of.sync(&mut first);
+        servers_of.sync(&mut second);
+
+        assert!(servers_of.0[&first.sync_state().unwrap().vault_id]
+            .items
+            .contains_key(&SETTINGS_ID));
+        assert!(!servers_of.0[&general].items.contains_key(&SETTINGS_ID));
+        assert!(!first
+            .payload
+            .records_in(Some(general))
+            .contains_key(&SETTINGS_ID));
+        assert_eq!(second.synced_settings(), Some(&state));
+    }
+
+    #[test]
+    fn a_settings_item_in_a_team_vault_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let TwoDevices {
+            mut second,
+            mut servers_of,
+            general,
+            ..
+        } = two_devices(&dir);
+        let planted = Record::Settings(settings(r#"{"theme":"dark"}"#, i64::MAX, Uuid::new_v4()));
+        let team_server = servers_of.0.get_mut(&general).unwrap();
+        team_server.latest_rev += 1;
+        team_server.items.insert(
+            SETTINGS_ID,
+            PulledItem {
+                id: SETTINGS_ID,
+                rev: team_server.latest_rev,
+                key_version: 1,
+                is_deleted: false,
+                blob: planted.seal(&second.item_key(Some(&[7; 32])), SETTINGS_ID),
+            },
+        );
+
+        servers_of.sync(&mut second);
+
+        assert!(second.synced_settings().is_none());
+        assert_eq!(second.vault_of(SETTINGS_ID), None);
+        let job = second
+            .begin_sync()
+            .into_iter()
+            .find(|job| job.vault_id == general);
+        assert_eq!(job.unwrap().cursor, servers_of.0[&general].latest_rev);
     }
 }
