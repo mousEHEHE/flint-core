@@ -3577,7 +3577,15 @@ async fn download_in_place<R: tokio::io::AsyncRead + Unpin>(
         path: target.path.clone(),
         is_finished: !is_new,
     };
-    copy_remote_to_local(remote_file, ranges, local_file, &target.path, reporter, track).await?;
+    copy_remote_to_local(
+        remote_file,
+        ranges,
+        local_file,
+        &target.path,
+        reporter,
+        track,
+    )
+    .await?;
     new_file_guard.is_finished = true;
     Ok(())
 }
