@@ -722,8 +722,9 @@ impl fmt::Debug for ServerEntry {
 }
 
 impl ServerEntry {
-    /// For a record leaving its team: what the team set that acts on this computer goes.
-    pub(crate) fn drop_team_options(&mut self) {
+    /// For a record leaving its team, or a personal copy of one: what the team set that acts
+    /// on this computer goes.
+    pub fn drop_team_options(&mut self) {
         self.proxy_command = None;
         self.forward_agent = false;
         for forward in &mut self.forwards {

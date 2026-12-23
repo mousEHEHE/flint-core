@@ -1192,6 +1192,12 @@ impl VaultManager {
         paths
     }
 
+    /// Its own name, without the parents.
+    pub fn group_name(&self, id: Uuid) -> Option<String> {
+        let group = self.payload.groups.iter().find(|g| g.id == id)?;
+        Some(group.name.clone())
+    }
+
     /// Case-insensitive; creates and saves the tag when missing, so re-imports don't duplicate it.
     pub fn find_or_create_tag(&mut self, name: &str) -> Result<Uuid, VaultError> {
         let name = name.trim();
@@ -1235,6 +1241,33 @@ impl VaultManager {
         });
         self.save()?;
         Ok(id)
+    }
+
+    /// Its hosts and child groups refer to it by id, so they stay in it.
+    pub fn rename_group(&mut self, id: Uuid, new_name: &str) -> Result<(), VaultError> {
+        let invalid = |message: String| Err(VaultError::InvalidGroupName(message));
+        let new_name = new_name.trim();
+        if new_name.is_empty() {
+            return invalid("the group needs a name".to_string());
+        }
+        if new_name.contains('/') {
+            return invalid("a group name cannot contain \"/\"".to_string());
+        }
+        let groups = &mut self.payload.groups;
+        let position = groups
+            .iter()
+            .position(|g| g.id == id)
+            .ok_or(VaultError::GroupNotFound(id))?;
+        let is_taken = groups.iter().any(|g| {
+            g.id != id
+                && g.parent_id == groups[position].parent_id
+                && g.name.to_lowercase() == new_name.to_lowercase()
+        });
+        if is_taken {
+            return invalid(format!("a group named \"{new_name}\" already exists here"));
+        }
+        groups[position].name = new_name.to_string();
+        self.save()
     }
 
     /// Drop tags and groups no host uses, so orphans don't clutter the pickers. Ancestors of a
@@ -2012,6 +2045,56 @@ mod tests {
             .unwrap();
         assert_eq!(summary.group_name.as_deref(), Some("infra / Web"));
         assert_eq!(summary.tag_names, vec!["vpn".to_string()]);
+    }
+
+    #[test]
+    fn renaming_a_group_keeps_its_hosts_and_child_groups() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("vault.bin");
+        let (mut vm, _) = VaultManager::create_with_params(&path, &pw("pw"), fast_kdf()).unwrap();
+        let infra = vm.find_or_create_group("infra", None).unwrap();
+        let web = vm.find_or_create_group("web", Some(infra)).unwrap();
+        let mut entry = test_entry();
+        entry.group = Some(web);
+        vm.add_entry(entry).unwrap();
+
+        vm.rename_group(infra, "  Production ").unwrap();
+        vm.lock();
+
+        let vm = VaultManager::unlock_with_password(&path, &pw("pw")).unwrap();
+        assert_eq!(
+            vm.list_group_paths(),
+            vec![
+                (infra, "Production".to_string()),
+                (web, "Production / web".to_string())
+            ]
+        );
+        let host = &vm.list_entries().unwrap()[0];
+        assert_eq!(host.group_name.as_deref(), Some("Production / web"));
+    }
+
+    #[test]
+    fn a_group_rename_refuses_bad_and_taken_names() {
+        let dir = tempdir().unwrap();
+        let (mut vm, _) = make_vault(dir.path());
+        let work = vm.find_or_create_group("Работа", None).unwrap();
+        let home = vm.find_or_create_group("home", None).unwrap();
+        vm.find_or_create_group("nested", Some(work)).unwrap();
+
+        for name in ["", "  ", "a/b", "РАБОТА"] {
+            let result = vm.rename_group(home, name);
+            assert!(
+                matches!(result, Err(VaultError::InvalidGroupName(_))),
+                "{name}"
+            );
+        }
+        assert!(matches!(
+            vm.rename_group(Uuid::new_v4(), "new"),
+            Err(VaultError::GroupNotFound(_))
+        ));
+        // Another case of its own name, and a name taken only under another parent.
+        vm.rename_group(home, "HOME").unwrap();
+        vm.rename_group(home, "nested").unwrap();
     }
 
     #[test]

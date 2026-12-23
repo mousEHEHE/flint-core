@@ -484,7 +484,17 @@ pub(crate) async fn run_shell(
     mut tab_visibility: watch::Receiver<bool>,
     signals: Arc<ShellSignals>,
 ) {
-    let mut emulator = TermEmulator::new(initial_rows, initial_cols);
+    let mut screen = Screen {
+        emulator: None,
+        cmd_rx,
+        event_tx,
+    };
+    let Screen {
+        emulator,
+        cmd_rx,
+        event_tx,
+    } = &mut screen;
+    let emulator = emulator.insert(TermEmulator::new(initial_rows, initial_cols));
     let mut window_visibility = IS_WINDOW_VISIBLE.subscribe();
     let mut is_snapshot_stale = false;
     // Output came in that the UI has not seen yet; the timer sends it.
@@ -518,46 +528,10 @@ pub(crate) async fn run_shell(
                         emulator.resize(rows, cols);
                         let _ = event_tx.send(ShellEvent::Snapshot(emulator.snapshot())).await;
                     }
-                    Ok(ShellCmd::SetSelection { ty, anchor, anchor_side, head, head_side, reply }) => {
-                        let range = emulator.set_selection(ty, anchor, anchor_side, head, head_side);
-                        let _ = reply.send(range);
-                    }
-                    Ok(ShellCmd::UpdateSelectionHead { head, head_side, reply }) => {
-                        let range = emulator.update_selection_head(head, head_side);
-                        let _ = reply.send(range);
-                    }
-                    Ok(ShellCmd::ExtractSelectionText { reply }) => {
-                        let _ = reply.send(emulator.selection_to_string());
-                    }
-                    Ok(ShellCmd::SelectAll { reply }) => {
-                        let range = emulator.select_all();
-                        let _ = reply.send(range);
-                    }
-                    Ok(ShellCmd::SetSearch { query, reply }) => {
-                        let total = emulator.set_search(query);
-                        let _ = reply.send(total);
-                        let _ = event_tx.send(ShellEvent::Snapshot(emulator.snapshot())).await;
-                    }
-                    Ok(ShellCmd::StepSearch { forward, reply }) => {
-                        let progress = emulator.step_search(forward);
-                        let _ = reply.send(progress);
-                        let _ = event_tx.send(ShellEvent::Snapshot(emulator.snapshot())).await;
-                    }
-                    Ok(ShellCmd::ScrollDelta(lines)) => {
-                        emulator.scroll_delta(lines);
-                        let _ = event_tx.send(ShellEvent::Snapshot(emulator.snapshot())).await;
-                    }
-                    Ok(ShellCmd::ScrollToOffset(offset)) => {
-                        emulator.scroll_to_offset(offset);
-                        let _ = event_tx.send(ShellEvent::Snapshot(emulator.snapshot())).await;
-                    }
-                    Ok(ShellCmd::ScrollTo(target)) => {
-                        emulator.scroll_to(target);
-                        let _ = event_tx.send(ShellEvent::Snapshot(emulator.snapshot())).await;
-                    }
-                    Ok(ShellCmd::ClearScrollback) => {
-                        emulator.clear_scrollback();
-                        let _ = event_tx.send(ShellEvent::Snapshot(emulator.snapshot())).await;
+                    Ok(cmd) => {
+                        if apply_screen_command(emulator, cmd) {
+                            let _ = event_tx.send(ShellEvent::Snapshot(emulator.snapshot())).await;
+                        }
                     }
                     Err(_) => {
                         // The tab was closed.
@@ -595,7 +569,7 @@ pub(crate) async fn run_shell(
                 match event {
                     LinkEvent::Output(data) => {
                         emulator.advance(data.as_ref());
-                        signals.store_from(&emulator);
+                        signals.store_from(emulator);
                         let replies = emulator.take_replies();
                         if !replies.is_empty() {
                             if let Err(e) = link.send(replies.as_slice()).await {
@@ -632,6 +606,94 @@ pub(crate) async fn run_shell(
                     }
                 }
             }
+        }
+    }
+}
+
+/// Runs a command that needs no link. Returns whether the screen has to be drawn again.
+fn apply_screen_command(emulator: &mut TermEmulator, cmd: ShellCmd) -> bool {
+    match cmd {
+        ShellCmd::Input(_) => return false,
+        ShellCmd::Resize { rows, cols } => emulator.resize(rows, cols),
+        ShellCmd::SetSelection {
+            ty,
+            anchor,
+            anchor_side,
+            head,
+            head_side,
+            reply,
+        } => {
+            let _ = reply.send(emulator.set_selection(ty, anchor, anchor_side, head, head_side));
+            return false;
+        }
+        ShellCmd::UpdateSelectionHead {
+            head,
+            head_side,
+            reply,
+        } => {
+            let _ = reply.send(emulator.update_selection_head(head, head_side));
+            return false;
+        }
+        ShellCmd::ExtractSelectionText { reply } => {
+            let _ = reply.send(emulator.selection_to_string());
+            return false;
+        }
+        ShellCmd::SelectAll { reply } => {
+            let _ = reply.send(emulator.select_all());
+            return false;
+        }
+        ShellCmd::SetSearch { query, reply } => {
+            let _ = reply.send(emulator.set_search(query));
+        }
+        ShellCmd::StepSearch { forward, reply } => {
+            let _ = reply.send(emulator.step_search(forward));
+        }
+        ShellCmd::ScrollDelta(lines) => emulator.scroll_delta(lines),
+        ShellCmd::ScrollToOffset(offset) => emulator.scroll_to_offset(offset),
+        ShellCmd::ScrollTo(target) => emulator.scroll_to(target),
+        ShellCmd::ClearScrollback => emulator.clear_scrollback(),
+    }
+    true
+}
+
+/// The screen outlives its link, so old output can still be scrolled and copied.
+/// Done on drop: a closing connection drops the worker in the middle of an await.
+struct Screen {
+    emulator: Option<TermEmulator>,
+    cmd_rx: Receiver<ShellCmd>,
+    event_tx: Sender<ShellEvent>,
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        // Closed: the tab is gone and nobody looks at the screen.
+        if self.cmd_rx.is_closed() {
+            return;
+        }
+        let Some(emulator) = self.emulator.take() else {
+            return;
+        };
+        let (cmd_rx, event_tx) = (self.cmd_rx.clone(), self.event_tx.clone());
+        let started = std::thread::Builder::new()
+            .name("closed-screen".to_string())
+            .spawn(move || serve_closed_screen(emulator, cmd_rx, event_tx));
+        if let Err(error) = started {
+            tracing::warn!(%error, "a closed terminal can't be scrolled");
+        }
+    }
+}
+
+/// Ends when the last handle to the shell is dropped.
+fn serve_closed_screen(
+    mut emulator: TermEmulator,
+    cmd_rx: Receiver<ShellCmd>,
+    event_tx: Sender<ShellEvent>,
+) {
+    // The last output may not have been sent yet.
+    let _ = event_tx.send_blocking(ShellEvent::Snapshot(emulator.snapshot()));
+    while let Ok(cmd) = cmd_rx.recv_blocking() {
+        if apply_screen_command(&mut emulator, cmd) {
+            let _ = event_tx.send_blocking(ShellEvent::Snapshot(emulator.snapshot()));
         }
     }
 }
@@ -725,6 +787,40 @@ pub fn editor_name(command: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closed_screen_is_still_searched_and_copied_until_its_tab_closes() {
+        let mut emulator = TermEmulator::new(4, 20);
+        emulator.advance(b"last words");
+        let (cmd_tx, cmd_rx) = async_channel::bounded(4);
+        let (event_tx, event_rx) = async_channel::unbounded();
+        drop(Screen {
+            emulator: Some(emulator),
+            cmd_rx,
+            event_tx,
+        });
+
+        cmd_tx
+            .send_blocking(ShellCmd::Input(b"typed".to_vec()))
+            .unwrap();
+        let (reply, matches) = oneshot::channel();
+        let query = "words".to_string();
+        cmd_tx
+            .send_blocking(ShellCmd::SetSearch { query, reply })
+            .unwrap();
+        assert_eq!(matches.blocking_recv(), Ok(1));
+
+        let (reply, _range) = oneshot::channel();
+        cmd_tx.send_blocking(ShellCmd::SelectAll { reply }).unwrap();
+        let (reply, text) = oneshot::channel();
+        cmd_tx
+            .send_blocking(ShellCmd::ExtractSelectionText { reply })
+            .unwrap();
+        assert_eq!(text.blocking_recv().unwrap().unwrap().trim(), "last words");
+
+        drop(cmd_tx);
+        while event_rx.recv_blocking().is_ok() {}
+    }
 
     fn editor_line(command: &str, path: &str) -> String {
         String::from_utf8(editor_input(command, path).unwrap()).unwrap()

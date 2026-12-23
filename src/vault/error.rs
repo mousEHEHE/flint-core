@@ -36,6 +36,12 @@ pub enum VaultError {
     #[error("this proxy is no longer in the vault")]
     ProxyNotFound(Uuid),
 
+    #[error("this group is no longer in the vault")]
+    GroupNotFound(Uuid),
+
+    #[error("{0}")]
+    InvalidGroupName(String),
+
     #[error("invalid SSH key: {0}")]
     InvalidKey(String),
 

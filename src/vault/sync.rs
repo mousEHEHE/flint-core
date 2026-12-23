@@ -3389,6 +3389,64 @@ JVQYXRijgS2+lOHD3S41AAAAAAECAwQF
     }
 
     #[test]
+    fn a_group_rename_reaches_the_other_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = synced_vault(&dir, "first.bin");
+        let mut second = second_device(&dir, &first);
+        let mut server = FakeServer::default();
+        let group = first.find_or_create_group("infra", None).unwrap();
+        let web = ServerEntry {
+            group: Some(group),
+            ..host("web")
+        };
+        first.add_entry(web).unwrap();
+        server.sync(&mut first);
+        server.sync(&mut second);
+
+        first.rename_group(group, "production").unwrap();
+        let changes = &first.begin_sync()[0].changes;
+        assert_eq!(changes.len(), 1, "only the group, not its hosts");
+        assert_eq!(changes[0].id, group);
+        server.sync(&mut first);
+        server.sync(&mut second);
+
+        let hosts = second.list_entries().unwrap();
+        assert_eq!(hosts[0].group_name.as_deref(), Some("production"));
+    }
+
+    #[test]
+    fn a_shared_hosts_group_and_tags_stay_personal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = synced_vault(&dir, "first.bin");
+        let (team, general) = (Uuid::new_v4(), Uuid::new_v4());
+        let shared = host("shared");
+        vault.add_entry(shared.clone()).unwrap();
+        join_team(&mut vault, team, &[(general, None)]);
+        vault.share_entry(shared.id, general).unwrap();
+        FakeServers::default().sync(&mut vault);
+
+        let group = vault.find_or_create_group("infra", None).unwrap();
+        let tag = vault.find_or_create_tag("prod").unwrap();
+        vault
+            .update_entry(ServerEntry {
+                group: Some(group),
+                tags: vec![tag],
+                ..shared.clone()
+            })
+            .unwrap();
+        vault.rename_group(group, "production").unwrap();
+
+        let jobs = vault.begin_sync();
+        let sent_to = |vault_id: Uuid| -> BTreeSet<Uuid> {
+            let job = jobs.iter().find(|job| job.vault_id == vault_id).unwrap();
+            job.changes.iter().map(|change| change.id).collect()
+        };
+        assert_eq!(sent_to(general), BTreeSet::from([shared.id]));
+        assert!(sent_to(jobs[0].vault_id).is_superset(&BTreeSet::from([group, tag])));
+        assert_eq!(vault.vault_of(shared.id), Some(general));
+    }
+
+    #[test]
     fn a_record_too_large_to_send_does_not_count_as_waiting() {
         let dir = tempfile::tempdir().unwrap();
         let mut first = synced_vault(&dir, "first.bin");
