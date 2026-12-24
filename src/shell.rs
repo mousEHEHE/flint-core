@@ -2,7 +2,7 @@ use async_channel::{Receiver, Sender};
 use russh::Channel;
 use russh::ChannelMsg;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use tokio::sync::{oneshot, watch};
@@ -85,17 +85,18 @@ pub enum AppCursorShape {
     Underline,
 }
 
-/// Cursor shape and bell count, read beside the snapshots. Kept out of
+/// Cursor shape, bell count and title, read beside the snapshots. Kept out of
 /// `TermSnapshot` and `ShellEvent` so front ends that build or match those
 /// need no change.
 #[derive(Default)]
 pub(crate) struct ShellSignals {
     cursor_shape: AtomicU8,
     bells: AtomicU64,
+    title: Mutex<String>,
 }
 
 impl ShellSignals {
-    fn store_from(&self, emulator: &TermEmulator) {
+    fn store_from(&self, emulator: &mut TermEmulator) {
         let shape = match emulator.app_cursor_shape() {
             None => 0,
             Some(AppCursorShape::Block) => 1,
@@ -104,6 +105,11 @@ impl ShellSignals {
         };
         self.cursor_shape.store(shape, Ordering::Relaxed);
         self.bells.store(emulator.bell_count(), Ordering::Relaxed);
+        if let Some(title) = emulator.take_title() {
+            if let Ok(mut current) = self.title.lock() {
+                *current = title;
+            }
+        }
     }
 }
 
@@ -145,6 +151,12 @@ impl ShellHandle {
         self.signals.bells.load(Ordering::Relaxed)
     }
 
+    /// The title a program set (OSC 0 and 2), safe to show. Read it when `bell_count` is read.
+    pub fn title(&self) -> Option<String> {
+        let title = self.signals.title.lock().ok()?;
+        (!title.is_empty()).then(|| title.clone())
+    }
+
     /// A hidden tab stops copying the screen, like a hidden window, and gets
     /// one fresh copy when shown again.
     pub fn set_visible(&self, is_visible: bool) {
@@ -157,6 +169,12 @@ impl ShellHandle {
 
     pub async fn send_input(&self, data: Vec<u8>) {
         let _ = self.cmd_tx.send(ShellCmd::Input(data)).await;
+    }
+
+    /// Tell an app that asked for it whether its terminal has the keyboard. Call it on
+    /// changes only.
+    pub async fn report_focus(&self, is_focused: bool) {
+        let _ = self.cmd_tx.send(ShellCmd::Focus(is_focused)).await;
     }
 
     pub async fn resize(&self, rows: u16, cols: u16) {
@@ -269,6 +287,8 @@ impl ShellHandle {
 
 pub enum ShellCmd {
     Input(Vec<u8>),
+    /// Not `Input`: that would scroll back to the prompt.
+    Focus(bool),
     Resize {
         rows: u16,
         cols: u16,
@@ -360,6 +380,18 @@ pub struct SnapshotCell {
     pub inverse: bool,
     pub wide_char: bool,
     pub wide_char_spacer: bool,
+    /// Combining marks, joiners and variation selectors drawn with `c`. Almost always `None`.
+    pub zerowidth: Option<Box<str>>,
+}
+
+impl SnapshotCell {
+    /// Appends the whole character: `c` and what belongs to it.
+    pub fn push_to(&self, text: &mut String) {
+        text.push(self.c);
+        if let Some(marks) = &self.zerowidth {
+            text.push_str(marks);
+        }
+    }
 }
 
 impl Default for SnapshotCell {
@@ -376,6 +408,7 @@ impl Default for SnapshotCell {
             inverse: false,
             wide_char: false,
             wide_char_spacer: false,
+            zerowidth: None,
         }
     }
 }
@@ -395,6 +428,8 @@ pub enum ShellLink {
 
 enum LinkEvent {
     Output(Vec<u8>),
+    /// An app did not end its synchronized update in time.
+    SyncExpired,
     Exited,
     /// The connection went away under the shell.
     Lost,
@@ -429,6 +464,16 @@ impl ShellLink {
         if let Self::Ssh(channel) = self {
             let _ = channel.close().await;
         }
+    }
+
+    /// Wakes at `sync_deadline` only while a synchronized update is open.
+    async fn recv_until(&mut self, sync_deadline: Option<std::time::Instant>) -> LinkEvent {
+        let Some(deadline) = sync_deadline else {
+            return self.recv().await;
+        };
+        tokio::time::timeout_at(deadline.into(), self.recv())
+            .await
+            .unwrap_or(LinkEvent::SyncExpired)
     }
 
     async fn recv(&mut self) -> LinkEvent {
@@ -514,9 +559,24 @@ pub(crate) async fn run_shell(
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Ok(ShellCmd::Input(data)) => {
+                        // It may be a password.
+                        let data = zeroize::Zeroizing::new(data);
                         emulator.scroll_to_bottom();
                         if let Err(e) = link.send(data.as_slice()).await {
                             let _ = event_tx.send(ShellEvent::Error(format!("send input: {e}"))).await;
+                            break;
+                        }
+                    }
+                    Ok(ShellCmd::Focus(is_focused)) => {
+                        let Some(report) = emulator.focus_report(is_focused) else {
+                            continue;
+                        };
+                        if !is_focused {
+                            // The app often redraws in answer. On a tab just left that is no news.
+                            last_hidden_output_at = Some(Instant::now());
+                        }
+                        if let Err(e) = link.send(report).await {
+                            let _ = event_tx.send(ShellEvent::Error(format!("send focus: {e}"))).await;
                             break;
                         }
                     }
@@ -565,10 +625,13 @@ pub(crate) async fn run_shell(
                 }
             }
 
-            event = link.recv() => {
+            event = link.recv_until(emulator.sync_deadline()) => {
                 match event {
-                    LinkEvent::Output(data) => {
-                        emulator.advance(data.as_ref());
+                    LinkEvent::Output(_) | LinkEvent::SyncExpired => {
+                        match event {
+                            LinkEvent::Output(data) => emulator.advance(&data),
+                            _ => emulator.end_sync(),
+                        }
                         signals.store_from(emulator);
                         let replies = emulator.take_replies();
                         if !replies.is_empty() {
@@ -613,7 +676,7 @@ pub(crate) async fn run_shell(
 /// Runs a command that needs no link. Returns whether the screen has to be drawn again.
 fn apply_screen_command(emulator: &mut TermEmulator, cmd: ShellCmd) -> bool {
     match cmd {
-        ShellCmd::Input(_) => return false,
+        ShellCmd::Input(_) | ShellCmd::Focus(_) => return false,
         ShellCmd::Resize { rows, cols } => emulator.resize(rows, cols),
         ShellCmd::SetSelection {
             ty,
@@ -689,7 +752,8 @@ fn serve_closed_screen(
     cmd_rx: Receiver<ShellCmd>,
     event_tx: Sender<ShellEvent>,
 ) {
-    // The last output may not have been sent yet.
+    // The last output may not have been sent yet, or sit in a synchronized update.
+    emulator.end_sync();
     let _ = event_tx.send_blocking(ShellEvent::Snapshot(emulator.snapshot()));
     while let Ok(cmd) = cmd_rx.recv_blocking() {
         if apply_screen_command(&mut emulator, cmd) {
@@ -704,7 +768,7 @@ fn is_shown(window: &watch::Receiver<bool>, tab: &watch::Receiver<bool>) -> bool
 
 /// One shell word for POSIX shells, fish and csh. `'`, `\` and `!` go outside the quotes:
 /// fish reads `\` in single quotes as an escape, and csh expands `!` history in them.
-pub(crate) fn shell_quote(text: &str) -> String {
+pub fn shell_quote(text: &str) -> String {
     let mut quoted = String::with_capacity(text.len() + 2);
     quoted.push('\'');
     for character in text.chars() {

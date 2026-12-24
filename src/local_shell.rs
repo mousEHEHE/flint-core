@@ -262,6 +262,66 @@ mod tests {
         assert!(screen.contains(&expected), "{screen}");
     }
 
+    fn sh() -> ShellHandle {
+        let sh = alacritty_terminal::tty::Shell::new("/bin/sh".into(), Vec::new());
+        open_with_shell(24, 80, None, Some(sh)).unwrap()
+    }
+
+    #[test]
+    fn a_synchronized_update_nobody_ends_is_shown_after_a_moment() {
+        let shell = sh();
+        send(&shell, "printf '\\033[?2026hheld%s\\n' back; cat\n");
+        let screen = screen_with(&shell, "heldback", std::time::Duration::from_secs(10));
+        assert!(screen.contains("heldback"), "{screen}");
+    }
+
+    #[test]
+    fn output_held_back_when_the_shell_ends_is_still_shown() {
+        let shell = sh();
+        send(&shell, "printf '\\033[?2026hheld%s\\n' back; exec true\n");
+        let events = shell.subscribe();
+        let mut has_exited = false;
+        let mut text = String::new();
+        // The closed screen sends its last snapshot after the exit.
+        while !(has_exited && text.contains("heldback")) {
+            match events.recv_blocking().unwrap() {
+                ShellEvent::Exited => has_exited = true,
+                ShellEvent::Snapshot(snapshot) => {
+                    text = snapshot.cells.iter().flatten().map(|cell| cell.c).collect();
+                    assert!(!has_exited || text.contains("heldback"), "{text}");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn focus_reaches_a_program_that_asked_and_no_other() {
+        let shell = sh();
+        futures::executor::block_on(shell.report_focus(true));
+        // Read with echo off, so what arrives is seen once, as `od` prints it.
+        send(
+            &shell,
+            "stty -echo raw; printf '\\033[?1004hask%s\\r\\n' ed; dd bs=1 count=6 2>/dev/null | od -An -c; stty sane\n",
+        );
+        let screen = screen_with(&shell, "asked", std::time::Duration::from_secs(10));
+        assert!(screen.contains("asked"), "{screen}");
+        futures::executor::block_on(shell.report_focus(false));
+        futures::executor::block_on(shell.report_focus(true));
+        let expected = "033   [   O 033   [   I";
+        let screen = screen_with(&shell, expected, std::time::Duration::from_secs(10));
+        assert!(screen.contains(expected), "{screen}");
+    }
+
+    #[test]
+    fn a_program_sets_the_title_of_its_terminal() {
+        let shell = sh();
+        assert_eq!(shell.title(), None);
+        send(&shell, "printf '\\033]0;my title\\007do%s\\n' ne\n");
+        screen_with(&shell, "done", std::time::Duration::from_secs(10));
+        assert_eq!(shell.title().as_deref(), Some("my title"));
+    }
+
     #[test]
     fn a_resize_reaches_the_programs_in_the_terminal() {
         let sh = alacritty_terminal::tty::Shell::new("/bin/sh".into(), Vec::new());

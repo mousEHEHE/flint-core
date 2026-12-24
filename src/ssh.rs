@@ -327,6 +327,8 @@ pub enum SshCmd {
         cmd: String,
         reply: tokio::sync::oneshot::Sender<Result<ExecHandle, SshError>>,
     },
+    /// See [`SshConnection::run_script`].
+    RunCommand(crate::remote_command::CommandRequest),
     /// No reply channel: the result and every later change arrive as
     /// [`SshConnectionEvent::ForwardChanged`].
     StartForward {
@@ -719,7 +721,7 @@ fn base_name(path: &str) -> &str {
 
 #[derive(Clone)]
 pub struct SshConnection {
-    cmd_tx: async_channel::Sender<SshCmd>,
+    pub(crate) cmd_tx: async_channel::Sender<SshCmd>,
     event_rx: async_channel::Receiver<SshConnectionEvent>,
 }
 
@@ -1292,6 +1294,9 @@ async fn run_connection(
                             let _ = reply.send(open_exec_channel(&*handle.read().await, cmd).await);
                         });
                     }
+                    SshCmd::RunCommand(request) => {
+                        tokio::task::spawn_local(crate::remote_command::run(handle.clone(), request));
+                    }
                     SshCmd::StartForward { spec } => {
                         start_forward(
                             &mut *handle.write().await, spec, &mut forwards, &forward_tx,
@@ -1642,6 +1647,10 @@ async fn open_sftp_channel(
     ))
 }
 
+/// As OpenSSH sends them. Without IUTF8 the server's line editor (`cat`, `read`, a sudo prompt)
+/// deletes one byte of a Cyrillic letter. A server that does not know a mode skips it.
+const PTY_MODES: [(russh::Pty, u32); 2] = [(russh::Pty::VERASE, 0x7f), (russh::Pty::IUTF8, 1)];
+
 async fn open_shell_channel(
     handle: &client::Handle<ClientHandler>,
     rows: u16,
@@ -1662,7 +1671,15 @@ async fn open_shell_channel(
     }
 
     channel
-        .request_pty(true, "xterm-256color", cols as u32, rows as u32, 0, 0, &[])
+        .request_pty(
+            true,
+            "xterm-256color",
+            cols as u32,
+            rows as u32,
+            0,
+            0,
+            &PTY_MODES,
+        )
         .await
         .map_err(|e| SshError::ShellOpen(e.to_string()))?;
 

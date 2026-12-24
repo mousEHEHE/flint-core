@@ -1,5 +1,6 @@
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -10,7 +11,7 @@ use alacritty_terminal::selection::{
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{ClipboardType, Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{
-    ClearMode, Color, CursorShape, CursorStyle, Handler, Processor,
+    ClearMode, Color, CursorShape, CursorStyle, Handler, NamedColor, Processor, Rgb,
 };
 
 use crate::shell::{
@@ -25,6 +26,43 @@ static SCROLLBACK_LINES: AtomicUsize = AtomicUsize::new(10_000);
 pub fn set_scrollback_lines(lines: usize) {
     SCROLLBACK_LINES.store(lines.max(1), Ordering::Relaxed);
 }
+
+/// The colours on screen, for programs that ask (OSC 4, 10, 11 and 12) to pick a dark or a
+/// light look.
+#[derive(Clone, Copy)]
+pub struct QueryColors {
+    pub xterm: &'static [(u8, u8, u8); 256],
+    pub foreground: (u8, u8, u8),
+    pub background: (u8, u8, u8),
+    pub cursor: (u8, u8, u8),
+}
+
+static QUERY_COLORS: RwLock<Option<QueryColors>> = RwLock::new(None);
+
+/// Applies to open terminals too. Until the first call the queries get no answer.
+pub fn set_query_colors(colors: QueryColors) {
+    if let Ok(mut current) = QUERY_COLORS.write() {
+        *current = Some(colors);
+    }
+}
+
+fn query_color(index: usize) -> Option<Rgb> {
+    let colors = (*QUERY_COLORS.read().ok()?)?;
+    let (r, g, b) = match index {
+        0..=255 => colors.xterm[index],
+        _ if index == NamedColor::Foreground as usize => colors.foreground,
+        _ if index == NamedColor::Background as usize => colors.background,
+        _ if index == NamedColor::Cursor as usize => colors.cursor,
+        _ => return None,
+    };
+    Some(Rgb { r, g, b })
+}
+
+const MAX_TITLE_CHARS: usize = 100;
+
+/// Most marks drawn on one character. A program can pile up any number, and every
+/// snapshot would copy them.
+const MAX_ZEROWIDTH: usize = 16;
 
 /// The default cursor style, never one an app can ask for: while the term
 /// reports it, no app has asked and the user's own shape applies.
@@ -41,16 +79,37 @@ struct ReplyCollector {
     replies: Arc<Mutex<Vec<u8>>>,
     copied: Arc<Mutex<Option<String>>>,
     bells: Arc<AtomicU64>,
+    title: Arc<Mutex<Option<String>>>,
+    may_have_reset: Arc<AtomicBool>,
+}
+
+impl ReplyCollector {
+    fn reply(&self, text: &str) {
+        if let Ok(mut replies) = self.replies.lock() {
+            replies.extend_from_slice(text.as_bytes());
+        }
+    }
+
+    fn set_title(&self, text: String) {
+        if let Ok(mut title) = self.title.lock() {
+            *title = Some(text);
+        }
+    }
 }
 
 impl EventListener for ReplyCollector {
     fn send_event(&self, event: Event) {
         match event {
-            Event::PtyWrite(text) => {
-                if let Ok(mut replies) = self.replies.lock() {
-                    replies.extend_from_slice(text.as_bytes());
+            Event::PtyWrite(text) => self.reply(&text),
+            Event::ColorRequest(index, to_reply) => {
+                if let Some(color) = query_color(index) {
+                    self.reply(&to_reply(color));
                 }
             }
+            Event::Title(text) => self.set_title(clean_title(&text)),
+            Event::ResetTitle => self.set_title(String::new()),
+            // Sent by a full reset (`ESC c`), which drops the title without a word.
+            Event::CursorBlinkingChange => self.may_have_reset.store(true, Ordering::Relaxed),
             Event::ClipboardStore(ClipboardType::Clipboard, text) => {
                 if let Ok(mut copied) = self.copied.lock() {
                     *copied = Some(text);
@@ -143,9 +202,40 @@ impl TermEmulator {
     }
 
     pub fn advance(&mut self, bytes: &[u8]) {
+        self.process(|processor, term| processor.advance(term, bytes));
+    }
+
+    /// When to call [`Self::end_sync`]: an app began a synchronized update (`CSI ?2026h`),
+    /// and its output is held back until it ends the update.
+    pub fn sync_deadline(&self) -> Option<Instant> {
+        self.processor.sync_timeout().sync_timeout()
+    }
+
+    /// Shows what a synchronized update held back, for an app that never ended it.
+    pub fn end_sync(&mut self) {
+        self.process(|processor, term| processor.stop_sync(term));
+    }
+
+    fn process(&mut self, run: impl FnOnce(&mut Processor, &mut Term<ReplyCollector>)) {
         let history_before = self.term.history_size();
-        self.processor.advance(&mut self.term, bytes);
+        run(&mut self.processor, &mut self.term);
+        if self.replies.may_have_reset.swap(false, Ordering::Relaxed) {
+            // The title is private: a push and a pop make the term report it again.
+            self.term.push_title();
+            self.term.pop_title();
+        }
         self.follow_scrolled_lines(history_before);
+    }
+
+    /// `CSI I` or `CSI O` for an app that asked for focus changes (mode 1004).
+    pub fn focus_report(&self, is_focused: bool) -> Option<&'static [u8]> {
+        let is_wanted = self.term.mode().contains(TermMode::FOCUS_IN_OUT);
+        is_wanted.then_some(if is_focused { b"\x1b[I" } else { b"\x1b[O" })
+    }
+
+    /// The title an app set since the last call, cleaned; empty when it took it back.
+    pub fn take_title(&mut self) -> Option<String> {
+        self.replies.title.lock().ok()?.take()
     }
 
     /// Answers since the last call; send them to the server after each [`Self::advance`].
@@ -483,7 +573,8 @@ impl TermEmulator {
     }
 
     /// A row's characters and the column of each. Wide characters (CJK, emoji) take two
-    /// cells; the spacer cell is skipped so it does not break a match.
+    /// cells; the spacer cell is skipped so it does not break a match. Combining marks
+    /// follow their letter with the same column.
     fn read_row(&self, line: i32, chars: &mut Vec<char>, columns: &mut Vec<usize>) {
         chars.clear();
         columns.clear();
@@ -499,6 +590,10 @@ impl TermEmulator {
             }
             chars.push(cell.c);
             columns.push(column);
+            for mark in cell.zerowidth().into_iter().flatten() {
+                chars.push(*mark);
+                columns.push(column);
+            }
         }
     }
 
@@ -518,17 +613,13 @@ impl TermEmulator {
 
         let mut start = 0;
         while start + needle.len() <= chars.len() {
-            let is_hit = needle
-                .iter()
-                .enumerate()
-                .all(|(i, n)| chars_match(chars[start + i], *n, is_case_sensitive));
-            if !is_hit {
+            let Some(end) = match_end(chars, columns, start, needle, is_case_sensitive) else {
                 start += 1;
                 continue;
-            }
+            };
 
             let first_column = columns[start];
-            let last_column = columns[start + needle.len() - 1];
+            let last_column = columns[end - 1];
             let is_wide = row[Column(last_column)].flags.contains(Flags::WIDE_CHAR);
             matches.push(GridSelectionRange {
                 start: GridPoint {
@@ -540,7 +631,7 @@ impl TermEmulator {
                     column: last_column + usize::from(is_wide),
                 },
             });
-            start += needle.len();
+            start = end;
         }
     }
 
@@ -556,6 +647,48 @@ impl TermEmulator {
             .into_iter()
             .find(|m| *m == current)
     }
+}
+
+/// Where the query found at `start` ends. Marks it does not have are passed over, so "cafes"
+/// finds "cafés" written with a combining accent.
+fn match_end(
+    chars: &[char],
+    columns: &[usize],
+    start: usize,
+    needle: &[char],
+    is_case_sensitive: bool,
+) -> Option<usize> {
+    let mut at = start;
+    for wanted in needle {
+        while !chars_match(*chars.get(at)?, *wanted, is_case_sensitive) {
+            let is_mark = at > start && columns[at] == columns[at - 1];
+            if !is_mark {
+                return None;
+            }
+            at += 1;
+        }
+        at += 1;
+    }
+    Some(at)
+}
+
+fn clean_title(text: &str) -> String {
+    let kept: String = clean_text(text).chars().take(MAX_TITLE_CHARS).collect();
+    kept.trim().to_string()
+}
+
+/// Text from a server, fit for a label: no control characters, and nothing that turns the
+/// text around or hides in it.
+pub fn clean_text(text: &str) -> String {
+    let is_unsafe = |c: &char| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{061C}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{FEFF}'
+            )
+            || matches!(c, '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}')
+    };
+    text.chars().filter(|c| !is_unsafe(c)).collect()
 }
 
 /// Smart case: an all-lowercase query matches any case, one with uppercase matches exactly.
@@ -614,6 +747,11 @@ fn to_snapshot_cell(cell: &alacritty_terminal::term::cell::Cell) -> SnapshotCell
         inverse: cell.flags.contains(Flags::INVERSE),
         wide_char: cell.flags.contains(Flags::WIDE_CHAR),
         wide_char_spacer: cell.flags.contains(Flags::WIDE_CHAR_SPACER),
+        zerowidth: cell
+            .zerowidth()
+            // A cell with a hyperlink has the list too, but empty.
+            .filter(|marks| !marks.is_empty())
+            .map(|marks| marks.iter().take(MAX_ZEROWIDTH).collect()),
     }
 }
 
@@ -689,6 +827,133 @@ mod tests {
         emulator.advance(b"ab\x1b[6n\x1b[c");
         assert_eq!(emulator.take_replies(), b"\x1b[1;3R\x1b[?6c".to_vec());
         assert!(emulator.take_replies().is_empty());
+    }
+
+    /// One test, as the colours are global: first unset, then set.
+    #[test]
+    fn colour_queries_are_answered_once_the_colours_are_known() {
+        let mut emulator = TermEmulator::new(4, 20);
+        emulator.advance(b"\x1b]11;?\x07\x1b]4;1;?\x07");
+        assert!(emulator.take_replies().is_empty());
+
+        static XTERM: [(u8, u8, u8); 256] = {
+            let mut colors = [(0, 0, 0); 256];
+            colors[1] = (0xEE, 0x5D, 0x43);
+            colors
+        };
+        set_query_colors(QueryColors {
+            xterm: &XTERM,
+            foreground: (1, 2, 3),
+            background: (0x23, 0x26, 0x2E),
+            cursor: (7, 8, 9),
+        });
+        // In the order asked, between other answers, with the terminator of the question.
+        emulator.advance(b"\x1b]11;?\x1b\\\x1b[5n\x1b]10;?\x07\x1b]12;?\x07\x1b]4;1;?\x07");
+        assert_eq!(
+            String::from_utf8(emulator.take_replies()).unwrap(),
+            "\x1b]11;rgb:2323/2626/2e2e\x1b\\\x1b[0n\x1b]10;rgb:0101/0202/0303\x07\
+             \x1b]12;rgb:0707/0808/0909\x07\x1b]4;1;rgb:eeee/5d5d/4343\x07"
+        );
+    }
+
+    #[test]
+    fn a_synchronized_update_left_open_can_be_ended() {
+        let mut emulator = TermEmulator::new(4, 20);
+        assert_eq!(emulator.sync_deadline(), None);
+        emulator.advance(b"\x1b[?2026hstuck");
+        assert!(emulator.sync_deadline().is_some());
+        assert_eq!(row_text(&emulator, 0), "");
+
+        emulator.end_sync();
+        assert_eq!(emulator.sync_deadline(), None);
+        assert_eq!(row_text(&emulator, 0), "stuck");
+        emulator.advance(b" on");
+        assert_eq!(row_text(&emulator, 0), "stuck on");
+    }
+
+    fn row_text(emulator: &TermEmulator, row: usize) -> String {
+        let mut text = String::new();
+        for cell in &emulator.snapshot().cells[row] {
+            cell.push_to(&mut text);
+        }
+        text.trim_end().to_string()
+    }
+
+    #[test]
+    fn combining_marks_reach_the_snapshot_and_plain_cells_carry_nothing() {
+        let mut emulator = TermEmulator::new(2, 20);
+        let text = "и\u{306}о \u{1F469}\u{200D}\u{1F4BB} x";
+        emulator.advance(text.as_bytes());
+        let cells = &emulator.snapshot().cells[0];
+        assert_eq!(cells[0].zerowidth.as_deref(), Some("\u{306}"));
+        assert_eq!(cells[1].zerowidth, None);
+        assert_eq!(cells[3].zerowidth.as_deref(), Some("\u{200D}"));
+
+        emulator.select_all();
+        assert_eq!(emulator.selection_to_string().unwrap().trim(), text);
+    }
+
+    #[test]
+    fn a_hyperlink_is_no_mark_and_a_pile_of_marks_is_cut() {
+        let mut emulator = TermEmulator::new(2, 20);
+        emulator.advance(b"\x1b]8;;http://a.b\x07L\x1b]8;;\x07");
+        emulator.advance(format!("e{}", "\u{301}".repeat(500)).as_bytes());
+        let cells = &emulator.snapshot().cells[0];
+        assert_eq!(cells[0].zerowidth, None);
+        let marks = cells[1].zerowidth.as_deref().unwrap();
+        assert_eq!(marks.chars().count(), MAX_ZEROWIDTH);
+    }
+
+    #[test]
+    fn search_finds_text_with_combining_marks_with_or_without_them() {
+        let mut emulator = emulator_with(&["cafe\u{301}s", "и\u{306}од"]);
+        assert_eq!(emulator.set_search("cafes".into()), 1);
+        assert_eq!(emulator.set_search("cafe\u{301}s".into()), 1);
+        assert_eq!(emulator.set_search("cafe\u{300}s".into()), 0);
+        assert_eq!(emulator.set_search("и\u{306}од".into()), 1);
+        assert_eq!(emulator.step_search(true), (1, 1));
+        let hit = emulator.snapshot().current_match.unwrap();
+        assert_eq!((hit.start.column, hit.end.column), (0, 2));
+    }
+
+    #[test]
+    fn titles_are_cleaned_and_taken_once() {
+        let mut emulator = TermEmulator::new(4, 20);
+        assert_eq!(emulator.take_title(), None);
+        emulator.advance("\x1b]0;root@web: ~\u{202E}gpj\u{200B}\x07".as_bytes());
+        assert_eq!(emulator.take_title().as_deref(), Some("root@web: ~gpj"));
+        assert_eq!(emulator.take_title(), None);
+
+        emulator.advance(format!("\x1b]2;{}\x07", "ж".repeat(5000)).as_bytes());
+        assert_eq!(
+            emulator.take_title().unwrap().chars().count(),
+            MAX_TITLE_CHARS
+        );
+        emulator.advance(b"\x1b]2;\x07");
+        assert_eq!(emulator.take_title().as_deref(), Some(""));
+    }
+
+    #[test]
+    fn a_full_reset_and_a_title_pop_bring_the_old_title_back() {
+        let mut emulator = TermEmulator::new(4, 20);
+        // vim: save the title, set its own, put the saved one back.
+        emulator.advance(b"\x1b]2;shell\x07\x1b[22;0t\x1b]2;vim\x07");
+        assert_eq!(emulator.take_title().as_deref(), Some("vim"));
+        emulator.advance(b"\x1b[23;0t");
+        assert_eq!(emulator.take_title().as_deref(), Some("shell"));
+        emulator.advance(b"\x1bc");
+        assert_eq!(emulator.take_title().as_deref(), Some(""));
+    }
+
+    #[test]
+    fn focus_is_reported_only_while_an_app_asks_for_it() {
+        let mut emulator = TermEmulator::new(4, 20);
+        assert_eq!(emulator.focus_report(true), None);
+        emulator.advance(b"\x1b[?1004h");
+        assert_eq!(emulator.focus_report(true), Some(&b"\x1b[I"[..]));
+        assert_eq!(emulator.focus_report(false), Some(&b"\x1b[O"[..]));
+        emulator.advance(b"\x1b[?1004l");
+        assert_eq!(emulator.focus_report(false), None);
     }
 
     #[test]
