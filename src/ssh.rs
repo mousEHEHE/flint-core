@@ -12,6 +12,7 @@ use crate::agent_forward::AgentEvent;
 use crate::connection::{is_loopback_bind, ForwardKind, ForwardSpec, ResolvedProxy};
 use crate::forward::{ForwardMsg, RunningForward};
 use crate::shell::{run_shell, ShellHandle};
+use crate::transfer_resume::{PartRecord, SourceStamp, TransferCheckpoint};
 
 /// Max directory listings in flight at once for [`SftpHandle::read_dir_batch`].
 /// Overlapping them hides per-request latency without flooding the server.
@@ -80,6 +81,10 @@ const WRITE_SLOT_BYTES: usize = 16 * 1024;
 const TRANSFER_CONCURRENCY: usize = 2;
 
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The end of an upload that may not be on the server yet. russh-sftp 2.4 sends up to 8 writes of at
+/// most [`TRANSFER_CHUNK`] before it looks at an answer (2.1 waits for each); twice that is safe for both.
+const UNCONFIRMED_UPLOAD: u64 = 16 * TRANSFER_CHUNK as u64;
 
 /// Chunks of one file that may wait between the two servers of a copy. With
 /// [`TRANSFER_CHUNK`] pieces that is about 1 MiB per file in flight.
@@ -329,6 +334,8 @@ pub enum SshCmd {
     },
     /// See [`SshConnection::run_script`].
     RunCommand(crate::remote_command::CommandRequest),
+    /// See [`SshConnection::open_root_sftp`].
+    OpenRootSftp(crate::root_sftp::RootSftpRequest),
     /// No reply channel: the result and every later change arrive as
     /// [`SshConnectionEvent::ForwardChanged`].
     StartForward {
@@ -464,13 +471,17 @@ pub enum SftpCmd {
         local: std::path::PathBuf,
         id: u64,
         cancel: CancelFlag,
+        checkpoint: Option<TransferCheckpoint>,
     },
     Upload {
         local: std::path::PathBuf,
         remote: String,
         id: u64,
         cancel: CancelFlag,
+        checkpoint: Option<TransferCheckpoint>,
     },
+    /// Remove the part file of a stopped transfer that will not go on.
+    DiscardPart(TransferCheckpoint),
     /// Copy `source_path` on the server behind `source` to `remote` here. This
     /// worker pulls the bytes; see [`SftpHandle::relay`].
     Relay {
@@ -678,6 +689,10 @@ struct TransferTrack {
     /// Set by a folder upload when one of its files failed, so the files
     /// still in flight stop and clean up after themselves.
     has_failed_sibling: CancelFlag,
+    /// Stops the transfer like a cancel, but what has arrived is kept.
+    pause: CancelFlag,
+    /// Set only for a transfer that can go on later. `None` for the single files of a folder.
+    checkpoint: Option<TransferCheckpoint>,
     /// Limits how many files of a folder upload write a chunk at once, see
     /// [`FOLDER_WRITE_CONCURRENCY`]. `None` for a transfer of one file.
     write_slots: Option<Arc<tokio::sync::Semaphore>>,
@@ -689,8 +704,26 @@ impl TransferTrack {
             id,
             cancel,
             has_failed_sibling: CancelFlag::default(),
+            pause: CancelFlag::default(),
+            checkpoint: None,
             write_slots: None,
         }
+    }
+
+    fn with_checkpoint(self, checkpoint: Option<TransferCheckpoint>) -> Self {
+        Self {
+            pause: checkpoint
+                .as_ref()
+                .map(|c| c.pause.clone())
+                .unwrap_or_default(),
+            checkpoint,
+            ..self
+        }
+    }
+
+    /// For a file that is overwritten in place: a pause halfway would leave it broken.
+    fn without_pause(&self) -> Self {
+        self.clone().with_checkpoint(None)
     }
 
     /// Shared by the files of one folder upload: follows `track`'s cancel flag
@@ -701,13 +734,28 @@ impl TransferTrack {
             write_slots: Some(Arc::new(tokio::sync::Semaphore::new(
                 FOLDER_WRITE_CONCURRENCY * TRANSFER_CHUNK / WRITE_SLOT_BYTES,
             ))),
+            pause: track.map(|t| t.pause.clone()).unwrap_or_default(),
             ..Self::new(track.map(|t| t.id).unwrap_or(0), cancel)
         }
     }
 
     fn canceled(&self) -> bool {
         use std::sync::atomic::Ordering;
-        self.cancel.load(Ordering::Relaxed) || self.has_failed_sibling.load(Ordering::Relaxed)
+        self.cancel.load(Ordering::Relaxed)
+            || self.has_failed_sibling.load(Ordering::Relaxed)
+            || self.pause.load(Ordering::Relaxed)
+    }
+
+    /// A cancel wins over a pause.
+    fn is_pausing(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.pause.load(Ordering::Relaxed) && !self.cancel.load(Ordering::Relaxed)
+    }
+
+    fn note_done(&self, end: u64, offset: u64) {
+        if let Some(checkpoint) = &self.checkpoint {
+            checkpoint.note_done(end, offset);
+        }
     }
 }
 
@@ -812,13 +860,19 @@ impl SshConnection {
 pub struct SftpHandle {
     cmd_tx: async_channel::Sender<SftpCmd>,
     event_rx: async_channel::Receiver<SftpEvent>,
-    /// The SSH connection the channel runs on, for commands like `rm -rf`.
+    /// The SSH connection the channel runs on, for commands like `rm -rf`. A dead one
+    /// for files as root: a command there would run as the normal user.
     connection: async_channel::WeakSender<SshCmd>,
 }
 
 impl SftpHandle {
     pub fn subscribe(&self) -> async_channel::Receiver<SftpEvent> {
         self.event_rx.clone()
+    }
+
+    /// The worker behind it has ended, with its channel or with the connection.
+    pub fn is_closed(&self) -> bool {
+        self.cmd_tx.is_closed()
     }
 
     // try_send on the unbounded queue fails only when the connection is gone.
@@ -832,6 +886,53 @@ impl SftpHandle {
     /// Queue a tracked download. `id` correlates progress/finish events with
     /// the UI task; setting `cancel` aborts between chunks.
     pub fn download(&self, remote: String, local: std::path::PathBuf, id: u64, cancel: CancelFlag) {
+        self.queue_download(remote, local, id, cancel, None);
+    }
+
+    /// Queue a tracked upload, see [`Self::download`].
+    pub fn upload(&self, local: std::path::PathBuf, remote: String, id: u64, cancel: CancelFlag) {
+        self.queue_upload(local, remote, id, cancel, None);
+    }
+
+    /// Like [`Self::download`], but it can be paused and goes on from what `checkpoint` holds.
+    /// A paused transfer is reported as canceled.
+    pub fn download_resumable(
+        &self,
+        remote: String,
+        local: std::path::PathBuf,
+        id: u64,
+        cancel: CancelFlag,
+        checkpoint: TransferCheckpoint,
+    ) {
+        self.queue_download(remote, local, id, cancel, Some(checkpoint));
+    }
+
+    /// The twin of [`Self::download_resumable`].
+    pub fn upload_resumable(
+        &self,
+        local: std::path::PathBuf,
+        remote: String,
+        id: u64,
+        cancel: CancelFlag,
+        checkpoint: TransferCheckpoint,
+    ) {
+        self.queue_upload(local, remote, id, cancel, Some(checkpoint));
+    }
+
+    /// Remove the part file of a stopped transfer, here or on the server.
+    pub fn discard_part(&self, checkpoint: TransferCheckpoint) {
+        checkpoint.remove_local_part();
+        let _ = self.cmd_tx.try_send(SftpCmd::DiscardPart(checkpoint));
+    }
+
+    fn queue_download(
+        &self,
+        remote: String,
+        local: std::path::PathBuf,
+        id: u64,
+        cancel: CancelFlag,
+        checkpoint: Option<TransferCheckpoint>,
+    ) {
         if self
             .cmd_tx
             .try_send(SftpCmd::Download {
@@ -839,6 +940,7 @@ impl SftpHandle {
                 local,
                 id,
                 cancel,
+                checkpoint,
             })
             .is_err()
         {
@@ -846,8 +948,14 @@ impl SftpHandle {
         }
     }
 
-    /// Queue a tracked upload, see [`Self::download`].
-    pub fn upload(&self, local: std::path::PathBuf, remote: String, id: u64, cancel: CancelFlag) {
+    fn queue_upload(
+        &self,
+        local: std::path::PathBuf,
+        remote: String,
+        id: u64,
+        cancel: CancelFlag,
+        checkpoint: Option<TransferCheckpoint>,
+    ) {
         if self
             .cmd_tx
             .try_send(SftpCmd::Upload {
@@ -855,6 +963,7 @@ impl SftpHandle {
                 remote,
                 id,
                 cancel,
+                checkpoint,
             })
             .is_err()
         {
@@ -1297,6 +1406,9 @@ async fn run_connection(
                     SshCmd::RunCommand(request) => {
                         tokio::task::spawn_local(crate::remote_command::run(handle.clone(), request));
                     }
+                    SshCmd::OpenRootSftp(request) => {
+                        tokio::task::spawn_local(crate::root_sftp::run(handle.clone(), request));
+                    }
                     SshCmd::StartForward { spec } => {
                         start_forward(
                             &mut *handle.write().await, spec, &mut forwards, &forward_tx,
@@ -1619,7 +1731,18 @@ async fn open_sftp_channel(
         .request_subsystem(true, "sftp")
         .await
         .map_err(|e| SshError::ChannelOpen(e.to_string()))?;
-    let sftp = SftpSession::new(channel.into_stream())
+    let (sftp, home_dir) = start_sftp(channel.into_stream()).await?;
+    let (sftp_handle, worker) = serve_sftp(sftp, connection);
+    // SftpSession may not be Send; this runtime is single-threaded.
+    tokio::task::spawn_local(worker);
+    Ok((sftp_handle, home_dir))
+}
+
+/// The session on an open stream, and the folder it starts in.
+pub(crate) async fn start_sftp(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+) -> Result<(SftpSession, String), SshError> {
+    let sftp = SftpSession::new(stream)
         .await
         .map_err(|e| SshError::SftpInit(e.to_string()))?;
 
@@ -1628,24 +1751,41 @@ async fn open_sftp_channel(
         .await
         .unwrap_or_else(|_| "/".to_string());
     tracing::info!(home_dir, "sftp session opened");
+    Ok((sftp, home_dir))
+}
 
+/// The handle, and the work behind it, which ends when every handle is dropped.
+pub(crate) fn serve_sftp(
+    sftp: SftpSession,
+    connection: async_channel::WeakSender<SshCmd>,
+) -> (SftpHandle, impl std::future::Future<Output = ()>) {
     // Unbounded: a dropped command would lose a transfer. Events stay bounded;
     // progress ticks may be dropped.
     let (sftp_cmd_tx, sftp_cmd_rx) = async_channel::unbounded::<SftpCmd>();
     let (sftp_event_tx, sftp_event_rx) = async_channel::bounded::<SftpEvent>(64);
 
-    // SftpSession may not be Send; this runtime is single-threaded.
-    tokio::task::spawn_local(handle_sftp_commands(sftp, sftp_cmd_rx, sftp_event_tx));
-
-    Ok((
-        SftpHandle {
-            cmd_tx: sftp_cmd_tx,
-            event_rx: sftp_event_rx,
-            connection,
-        },
-        home_dir,
-    ))
+    let handle = SftpHandle {
+        cmd_tx: sftp_cmd_tx,
+        event_rx: sftp_event_rx,
+        connection,
+    };
+    (
+        handle,
+        handle_sftp_commands(sftp, sftp_cmd_rx, sftp_event_tx),
+    )
 }
+
+/// russh's own list with AES-256-GCM first. OpenSSH renews ChaCha20's key after
+/// 1 GB, and russh 0.45 takes that for an attack and drops the connection.
+/// shortcut: a host with a low `RekeyLimit` still cuts long downloads, until
+/// russh is updated.
+const CIPHERS: &[russh::cipher::Name] = &[
+    russh::cipher::AES_256_GCM,
+    russh::cipher::CHACHA20_POLY1305,
+    russh::cipher::AES_256_CTR,
+    russh::cipher::AES_192_CTR,
+    russh::cipher::AES_128_CTR,
+];
 
 /// As OpenSSH sends them. Without IUTF8 the server's line editor (`cat`, `read`, a sudo prompt)
 /// deletes one byte of a Cyrillic letter. A server that does not know a mode skips it.
@@ -1799,9 +1939,10 @@ async fn handle_sftp_commands(
                 local,
                 id,
                 cancel,
+                checkpoint,
             } => {
                 let claim = lanes.claim(TransferTarget::Local(local.clone()));
-                let track = TransferTrack::new(id, cancel);
+                let track = TransferTrack::new(id, cancel).with_checkpoint(checkpoint);
                 transfers.spawn_local(run_tracked_download(
                     lanes.clone(),
                     claim,
@@ -1816,9 +1957,10 @@ async fn handle_sftp_commands(
                 remote,
                 id,
                 cancel,
+                checkpoint,
             } => {
                 let claim = lanes.claim(TransferTarget::Remote(remote.clone()));
-                let track = TransferTrack::new(id, cancel);
+                let track = TransferTrack::new(id, cancel).with_checkpoint(checkpoint);
                 transfers.spawn_local(run_tracked_upload(
                     lanes.clone(),
                     claim,
@@ -1827,6 +1969,9 @@ async fn handle_sftp_commands(
                     track,
                 ));
             }
+
+            // Here and not in a task, so the next listing no longer shows the file.
+            SftpCmd::DiscardPart(checkpoint) => discard_part(&sftp, &checkpoint).await,
 
             SftpCmd::Relay {
                 source,
@@ -2073,7 +2218,7 @@ fn log_transfer_task_end(joined: Result<(), tokio::task::JoinError>) {
 
 /// The place a transfer writes to.
 #[derive(Debug, Clone, PartialEq)]
-enum TransferTarget {
+pub(crate) enum TransferTarget {
     Local(std::path::PathBuf),
     Remote(String),
 }
@@ -2296,6 +2441,41 @@ async fn report_tracked_transfer(
     }
 }
 
+/// Keep the part file of a stopped transfer only after a pause or a lost connection.
+async fn settle_part(sftp: &SftpSession, track: &TransferTrack, result: &anyhow::Result<usize>) {
+    let (Some(checkpoint), Err(error)) = (&track.checkpoint, result) else {
+        return;
+    };
+    let is_kept = if error.is::<TransferCanceled>() {
+        track.is_pausing()
+    } else {
+        is_link_lost(sftp, error).await
+    };
+    if !is_kept {
+        discard_part(sftp, checkpoint).await;
+    }
+}
+
+/// Requests time out before the connection itself is given up.
+async fn is_link_lost(sftp: &SftpSession, error: &anyhow::Error) -> bool {
+    error.to_string().ends_with("Timeout")
+        || matches!(sftp.canonicalize(".").await, Err(e) if !is_server_answer(&e))
+}
+
+/// The server refused, as opposed to no answer at all.
+fn is_server_answer(error: &russh_sftp::client::error::Error) -> bool {
+    matches!(error, russh_sftp::client::error::Error::Status(_))
+}
+
+async fn discard_part(sftp: &SftpSession, checkpoint: &TransferCheckpoint) {
+    checkpoint.remove_local_part();
+    if let Some(TransferTarget::Remote(part)) = checkpoint.take_part().map(|record| record.part) {
+        if let Err(e) = sftp.remove_file(part.as_str()).await {
+            tracing::warn!(%e, part, "could not remove the part file");
+        }
+    }
+}
+
 async fn run_tracked_download(
     lanes: TransferLanes,
     claim: TargetClaim,
@@ -2317,6 +2497,7 @@ async fn run_tracked_download(
         }
         None => Err(anyhow::Error::new(TransferCanceled)),
     };
+    settle_part(&lanes.sftp, &track, &result).await;
     // Free the target before the events: a full event queue must not hold up
     // the next transfer.
     drop(claim);
@@ -2347,6 +2528,7 @@ async fn run_tracked_upload(
         }
         None => Err(anyhow::Error::new(TransferCanceled)),
     };
+    settle_part(&lanes.sftp, &track, &result).await;
     drop(claim);
     let outcome = transfer_outcome(result, "upload", &remote);
     let name = base_name(&remote).to_string();
@@ -2622,6 +2804,10 @@ where
         keepalive_interval: keepalive_interval(),
         keepalive_max: 6,
         inactivity_timeout: None,
+        preferred: russh::Preferred {
+            cipher: CIPHERS.into(),
+            ..Default::default()
+        },
         ..Default::default()
     });
 
@@ -3282,21 +3468,94 @@ async fn download(
     events: Option<&async_channel::Sender<SftpEvent>>,
     track: Option<&TransferTrack>,
 ) -> anyhow::Result<usize> {
-    let meta = sftp.metadata(remote).await.ok();
+    let meta = match sftp.metadata(remote).await {
+        Ok(meta) => Some(meta),
+        Err(e) if is_server_answer(&e) => None,
+        // Says nothing about the file, so what has arrived must stay.
+        Err(e) => return Err(e.into()),
+    };
     if meta.as_ref().map(|m| m.is_dir()).unwrap_or(false) {
         return download_dir(sftp, remote, local, events, track).await;
     }
+    let stamp = meta
+        .as_ref()
+        .filter(|m| m.file_type().is_file())
+        .and_then(|m| SourceStamp::remote(m.size, m.mtime));
     let total = meta.and_then(|m| m.size).unwrap_or(0);
     let reporter =
         events.map(|tx| TransferReporter::new(tx, track.map(|t| t.id), base_name(remote), total));
-    download_file_streaming(sftp, remote, local, Some(total), reporter.as_ref(), track).await?;
+    let reporter = reporter.as_ref();
+    if let Some(checkpoint) = track.and_then(|t| t.checkpoint.as_ref()) {
+        if resume_download(sftp, remote, local, stamp, checkpoint, reporter, track).await? {
+            return Ok(0);
+        }
+        discard_part(sftp, checkpoint).await;
+    }
+    download_file_streaming(sftp, remote, local, Some(total), stamp, reporter, track).await?;
     Ok(0)
+}
+
+/// Fetch only what the part file still misses. False when there is nothing safe to go on with.
+async fn resume_download(
+    sftp: &SftpSession,
+    remote: &str,
+    local: &std::path::Path,
+    stamp: Option<SourceStamp>,
+    checkpoint: &TransferCheckpoint,
+    reporter: Option<&TransferReporter<'_>>,
+    track: Option<&TransferTrack>,
+) -> anyhow::Result<bool> {
+    let Some(record) = checkpoint.part() else {
+        return Ok(false);
+    };
+    let target = local_write_target(local).await?;
+    let TransferTarget::Local(part) = &record.part else {
+        return Ok(false);
+    };
+    let part_len = tokio::fs::symlink_metadata(part)
+        .await
+        .ok()
+        .filter(|meta| meta.is_file())
+        .map(|meta| meta.len());
+    if Some(record.stamp) != stamp
+        || record.target != TransferTarget::Local(target.path.clone())
+        || part_len.is_none_or(|len| len < record.min_len)
+    {
+        tracing::info!(remote, "the download cannot go on, starting over");
+        return Ok(false);
+    }
+    let ranges = open_handles(sftp, remote, record.missing()).await?;
+    tracing::info!(remote, done = record.done(), "download goes on");
+    if let Some(reporter) = reporter {
+        reporter.add(record.done());
+    }
+    copy_ranges(ranges, part, reporter, track).await?;
+
+    let meta = sftp.metadata(remote).await?;
+    let is_same_source = SourceStamp::remote(meta.size, meta.mtime) == stamp;
+    let Some(record) = checkpoint.take_part() else {
+        return Err(anyhow::Error::new(TransferCanceled));
+    };
+    let mut part_guard = RemoveUnlessFinished {
+        path: part.clone(),
+        is_finished: false,
+    };
+    anyhow::ensure!(is_same_source, "the file changed during the download");
+    let part_len = tokio::fs::metadata(part).await?.len();
+    anyhow::ensure!(
+        part_len == record.stamp.size,
+        "the copy has a wrong size: {part_len} bytes"
+    );
+    publish_local_part(part, &target).await?;
+    part_guard.is_finished = true;
+    Ok(true)
 }
 
 struct DownloadItem {
     remote: String,
     local: std::path::PathBuf,
     size: u64,
+    stamp: Option<SourceStamp>,
 }
 
 /// Walks the tree first for the total size, then fetches files concurrently.
@@ -3309,6 +3568,17 @@ async fn download_dir(
     track: Option<&TransferTrack>,
 ) -> anyhow::Result<usize> {
     use futures::stream::{self, StreamExt as _, TryStreamExt as _};
+
+    let checkpoint = track.and_then(|t| t.checkpoint.as_ref());
+    if let Some(checkpoint) = checkpoint {
+        discard_part(sftp, checkpoint).await;
+        checkpoint.begin_folder();
+    }
+    let files_track = track.map(|track| TransferTrack {
+        checkpoint: None,
+        ..track.clone()
+    });
+    let files_track = files_track.as_ref();
 
     // Breadth-first, each level listed concurrently: about one round-trip per level.
     let mut files: Vec<DownloadItem> = Vec::new();
@@ -3362,6 +3632,7 @@ async fn download_dir(
                         remote: child_remote,
                         local: child_local,
                         size: entry.size,
+                        stamp: SourceStamp::remote(Some(entry.size), Some(entry.mtime)),
                     });
                 } else {
                     if entry.kind == EntryKind::Symlink {
@@ -3396,23 +3667,56 @@ async fn download_dir(
         reporter.emit();
     }
 
+    // An error drops the files in flight at once. After a pause they are awaited instead: one that is
+    // written in place must be finished.
+    let is_paused = std::cell::Cell::new(false);
+    let is_paused = &is_paused;
     stream::iter(files.into_iter().map(Ok::<_, anyhow::Error>))
         .try_for_each_concurrent(FOLDER_FILE_CONCURRENCY, |item| async move {
-            if track.map(|t| t.canceled()).unwrap_or(false) {
-                return Err(anyhow::Error::new(TransferCanceled));
+            if is_local_file_done(checkpoint, &item).await {
+                if let Some(reporter) = reporter {
+                    reporter.add(item.size);
+                }
+                return Ok(());
             }
-            download_file_streaming(sftp, &item.remote, &item.local, None, reporter, track)
-                .await
-                .map_err(|e| {
-                    if e.is::<TransferCanceled>() {
-                        e
-                    } else {
-                        anyhow::anyhow!("download {}: {e}", item.remote)
+            let result = if files_track.is_some_and(|t| t.canceled()) {
+                Err(anyhow::Error::new(TransferCanceled))
+            } else {
+                let (remote, local) = (&item.remote, &item.local);
+                download_file_streaming(sftp, remote, local, None, None, reporter, files_track)
+                    .await
+            };
+            match result {
+                Ok(()) => {
+                    if let (Some(checkpoint), Some(stamp)) = (checkpoint, item.stamp) {
+                        checkpoint.note_finished(item.remote, stamp);
                     }
-                })
+                    Ok(())
+                }
+                Err(e) if e.is::<TransferCanceled>() => {
+                    if files_track.is_some_and(|t| t.is_pausing()) {
+                        is_paused.set(true);
+                        return Ok(());
+                    }
+                    Err(e)
+                }
+                Err(e) => Err(anyhow::anyhow!("download {}: {e}", item.remote)),
+            }
         })
         .await?;
+    if is_paused.get() {
+        return Err(anyhow::Error::new(TransferCanceled));
+    }
     Ok(skipped_links)
+}
+
+/// The file arrived in an earlier run, has not changed since, and is still here.
+async fn is_local_file_done(checkpoint: Option<&TransferCheckpoint>, item: &DownloadItem) -> bool {
+    if !checkpoint.is_some_and(|c| c.is_finished(&item.remote, item.stamp)) {
+        return false;
+    }
+    let meta = tokio::fs::metadata(&item.local).await;
+    meta.is_ok_and(|meta| meta.is_file() && meta.len() == item.size)
 }
 
 /// Suffix of the temporary file a transfer writes before it replaces the real one.
@@ -3424,6 +3728,19 @@ fn local_part_path(target: &std::path::Path) -> std::path::PathBuf {
     let mut name = target.as_os_str().to_owned();
     name.push(PART_SUFFIX);
     std::path::PathBuf::from(name)
+}
+
+fn local_resumable_part_path(target: &std::path::Path) -> std::path::PathBuf {
+    let mut name = target.as_os_str().to_owned();
+    name.push(resumable_part_suffix());
+    std::path::PathBuf::from(name)
+}
+
+/// The part file of a transfer that can go on later. No other transfer, here or on another computer,
+/// writes to this name.
+fn resumable_part_suffix() -> String {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    format!(".{}{PART_SUFFIX}", &id[..8])
 }
 
 /// Runs on drop, so it also covers a transfer whose future is dropped midway
@@ -3489,6 +3806,7 @@ async fn download_file_streaming(
     remote: &str,
     local: &std::path::Path,
     parallel_len: Option<u64>,
+    stamp: Option<SourceStamp>,
     reporter: Option<&TransferReporter<'_>>,
     track: Option<&TransferTrack>,
 ) -> anyhow::Result<()> {
@@ -3498,21 +3816,29 @@ async fn download_file_streaming(
         Some(len) if len >= PARALLEL_DOWNLOAD_MIN => open_ranges(sftp, remote, len).await,
         _ => Vec::new(),
     };
-    write_local_target(&mut remote_file, ranges, &target, reporter, track).await
+    write_local_target(&mut remote_file, ranges, &target, stamp, reporter, track).await
 }
 
 /// One extra remote handle per range; empty when any of them fails to open, so
 /// the download falls back to one stream.
 async fn open_ranges(sftp: &SftpSession, remote: &str, len: u64) -> Vec<RemoteRange> {
-    let ranges = split_ranges(len, PARALLEL_DOWNLOAD_HANDLES);
-    let opened = futures::future::join_all(ranges.iter().map(|_| sftp.open(remote))).await;
-    match opened.into_iter().collect::<Result<Vec<_>, _>>() {
-        Ok(files) => files.into_iter().zip(ranges).collect(),
+    match open_handles(sftp, remote, split_ranges(len, PARALLEL_DOWNLOAD_HANDLES)).await {
+        Ok(ranges) => ranges,
         Err(e) => {
             tracing::warn!(%e, remote, "no extra handles, downloading in one stream");
             Vec::new()
         }
     }
+}
+
+async fn open_handles(
+    sftp: &SftpSession,
+    remote: &str,
+    ranges: Vec<std::ops::Range<u64>>,
+) -> Result<Vec<RemoteRange>, russh_sftp::client::error::Error> {
+    let opened = futures::future::join_all(ranges.iter().map(|_| sftp.open(remote))).await;
+    let files = opened.into_iter().collect::<Result<Vec<_>, _>>()?;
+    Ok(files.into_iter().zip(ranges).collect())
 }
 
 type RemoteRange = (russh_sftp::client::fs::File, std::ops::Range<u64>);
@@ -3532,38 +3858,63 @@ async fn write_local_target<R: tokio::io::AsyncRead + Unpin>(
     source: &mut R,
     ranges: Vec<RemoteRange>,
     target: &LocalTarget,
+    stamp: Option<SourceStamp>,
     reporter: Option<&TransferReporter<'_>>,
     track: Option<&TransferTrack>,
 ) -> anyhow::Result<()> {
-    let part = local_part_path(&target.path);
+    let resumable = track.and_then(|t| t.checkpoint.as_ref()).zip(stamp);
+    let part = match resumable {
+        Some(_) => local_resumable_part_path(&target.path),
+        None => local_part_path(&target.path),
+    };
     let part_file = match tokio::fs::File::create(&part).await {
         Ok(file) => file,
         // The folder takes no new files (or the name is too long), but the
         // target may still be writable in place.
         Err(e) if target.permissions.is_none() || is_local_name_refused(&e) => {
             tracing::warn!(?e, part = %part.display(), "no temporary file, downloading in place");
-            return download_in_place(source, ranges, target, reporter, track).await;
+            let track = track.map(TransferTrack::without_pause);
+            return download_in_place(source, ranges, target, reporter, track.as_ref()).await;
         }
         // Any other reason (disk full, quota) would also break an in-place
         // write, but only after it had emptied the existing file.
         Err(e) => anyhow::bail!("create {}: {e}", part.display()),
     };
+    // While it is on record, the part file belongs to the checkpoint.
     let mut part_guard = RemoveUnlessFinished {
         path: part.clone(),
-        is_finished: false,
+        is_finished: resumable.is_some(),
     };
+    if let Some((checkpoint, stamp)) = resumable {
+        let missing = match ranges.is_empty() {
+            true => std::iter::once(0..stamp.size).collect(),
+            false => ranges.iter().map(|(_, range)| range.clone()).collect(),
+        };
+        let [target, part] = [&target.path, &part].map(|p| TransferTarget::Local(p.clone()));
+        checkpoint.begin_part(PartRecord::new(stamp, target, part, missing));
+    }
     copy_remote_to_local(source, ranges, part_file, &part, reporter, track).await?;
+    if let Some((checkpoint, _)) = resumable {
+        if checkpoint.take_part().is_none() {
+            return Err(anyhow::Error::new(TransferCanceled));
+        }
+        part_guard.is_finished = false;
+    }
+    publish_local_part(&part, target).await?;
+    part_guard.is_finished = true;
+    Ok(())
+}
 
+/// Move a finished part file to its real name.
+async fn publish_local_part(part: &std::path::Path, target: &LocalTarget) -> anyhow::Result<()> {
     if let Some(permissions) = target.permissions.clone() {
-        if let Err(e) = tokio::fs::set_permissions(&part, permissions).await {
+        if let Err(e) = tokio::fs::set_permissions(part, permissions).await {
             tracing::warn!(?e, part = %part.display(), "could not keep the old file's permissions");
         }
     }
-    tokio::fs::rename(&part, &target.path)
+    tokio::fs::rename(part, &target.path)
         .await
-        .map_err(|e| anyhow::anyhow!("replace {}: {e}", target.path.display()))?;
-    part_guard.is_finished = true;
-    Ok(())
+        .map_err(|e| anyhow::anyhow!("replace {}: {e}", target.path.display()))
 }
 
 /// The folder itself refuses a file of this name, which says nothing about
@@ -3616,17 +3967,15 @@ async fn copy_remote_to_local<R: tokio::io::AsyncRead + Unpin>(
     reporter: Option<&TransferReporter<'_>>,
     track: Option<&TransferTrack>,
 ) -> anyhow::Result<()> {
-    use futures::stream::{self, StreamExt as _, TryStreamExt as _};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     if !ranges.is_empty() {
-        let count = ranges.len();
-        return stream::iter(ranges)
-            .map(|(remote, range)| copy_range(remote, range, path, reporter, track))
-            .buffer_unordered(count)
-            .try_collect()
-            .await;
+        return copy_ranges(ranges, path, reporter, track).await;
     }
+    let recorded_size = track
+        .and_then(|t| t.checkpoint.as_ref()?.part())
+        .map(|record| record.stamp.size);
+    let mut offset = 0u64;
     let mut buf = vec![0u8; TRANSFER_CHUNK];
     loop {
         if track.map(|t| t.canceled()).unwrap_or(false) {
@@ -3636,10 +3985,11 @@ async fn copy_remote_to_local<R: tokio::io::AsyncRead + Unpin>(
         if n == 0 {
             break;
         }
-        local_file
-            .write_all(&buf[..n])
-            .await
-            .map_err(|e| anyhow::anyhow!("write {}: {e}", path.display()))?;
+        write_local_chunk(&mut local_file, &buf[..n], path).await?;
+        offset += n as u64;
+        if let (Some(track), Some(size)) = (track, recorded_size) {
+            track.note_done(size, offset);
+        }
         if let Some(reporter) = reporter {
             reporter.add(n as u64);
         }
@@ -3651,6 +4001,36 @@ async fn copy_remote_to_local<R: tokio::io::AsyncRead + Unpin>(
     Ok(())
 }
 
+async fn copy_ranges(
+    ranges: Vec<RemoteRange>,
+    path: &std::path::Path,
+    reporter: Option<&TransferReporter<'_>>,
+    track: Option<&TransferTrack>,
+) -> anyhow::Result<()> {
+    use futures::stream::{self, StreamExt as _, TryStreamExt as _};
+
+    stream::iter(ranges)
+        .map(|(remote, range)| copy_range(remote, range, path, reporter, track))
+        .buffer_unordered(PARALLEL_DOWNLOAD_HANDLES as usize)
+        .try_collect()
+        .await
+}
+
+/// The flush matters: without it tokio's file returns before the bytes are written.
+async fn write_local_chunk(
+    file: &mut tokio::fs::File,
+    chunk: &[u8],
+    path: &std::path::Path,
+) -> anyhow::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+
+    let result = match file.write_all(chunk).await {
+        Ok(()) => file.flush().await,
+        Err(e) => Err(e),
+    };
+    result.map_err(|e| anyhow::anyhow!("write {}: {e}", path.display()))
+}
+
 /// Copy `range` of `remote` to the same offsets of the local file at `path`.
 async fn copy_range(
     mut remote: russh_sftp::client::fs::File,
@@ -3660,7 +4040,7 @@ async fn copy_range(
     track: Option<&TransferTrack>,
 ) -> anyhow::Result<()> {
     use std::io::SeekFrom;
-    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
     let mut local = tokio::fs::OpenOptions::new()
         .write(true)
@@ -3683,19 +4063,15 @@ async fn copy_range(
         if n == 0 {
             anyhow::bail!("the remote file got shorter during the download");
         }
-        local
-            .write_all(&buf[..n])
-            .await
-            .map_err(|e| anyhow::anyhow!("write {}: {e}", path.display()))?;
+        write_local_chunk(&mut local, &buf[..n], path).await?;
+        left -= n as u64;
+        if let Some(track) = track {
+            track.note_done(range.end, range.end - left);
+        }
         if let Some(reporter) = reporter {
             reporter.add(n as u64);
         }
-        left -= n as u64;
     }
-    local
-        .flush()
-        .await
-        .map_err(|e| anyhow::anyhow!("flush {}: {e}", path.display()))?;
     Ok(())
 }
 
@@ -3737,6 +4113,8 @@ pub enum UploadFrom {
 pub struct UploadItem {
     from: UploadFrom,
     remote: String,
+    /// `None` for a copy between servers, which always starts from zero.
+    stamp: Option<SourceStamp>,
 }
 
 /// What a folder upload or a copy between servers has to do.
@@ -3807,6 +4185,7 @@ async fn plan_upload_of_dir(
             plan.files.push(UploadItem {
                 from: UploadFrom::Local(entry.path()),
                 remote: child_remote,
+                stamp: SourceStamp::local(&meta),
             });
         } else {
             if ft.is_symlink() {
@@ -3841,6 +4220,7 @@ async fn plan_remote_copy(
         plan.files.push(UploadItem {
             from: UploadFrom::Peer(source.to_string()),
             remote: target.to_string(),
+            stamp: None,
         });
         return Ok(plan);
     }
@@ -3898,6 +4278,7 @@ fn add_listing_to_plan(
                 plan.files.push(UploadItem {
                     from: UploadFrom::Peer(child_source),
                     remote: child_target,
+                    stamp: None,
                 });
             }
             EntryKind::Symlink => {
@@ -3997,6 +4378,10 @@ async fn upload_dir(
     events: Option<&async_channel::Sender<SftpEvent>>,
     track: Option<&TransferTrack>,
 ) -> anyhow::Result<usize> {
+    if let Some(checkpoint) = track.and_then(|t| t.checkpoint.as_ref()) {
+        discard_part(sftp, checkpoint).await;
+        checkpoint.begin_folder();
+    }
     let plan = plan_folder_upload(local, remote, track).await?;
     send_plan(
         sftp,
@@ -4056,12 +4441,19 @@ async fn send_plan(
     }
 
     let verb = if peer.is_some() { "copy" } else { "upload" };
+    let checkpoint = track.and_then(|t| t.checkpoint.as_ref());
     let files_track = TransferTrack::for_folder_files(track);
     let files_track = &files_track;
     let mut results = stream::iter(plan.files)
         .map(|item| async move {
             if files_track.canceled() {
                 return Err(anyhow::Error::new(TransferCanceled));
+            }
+            if let Some(size) = size_if_uploaded(sftp, checkpoint, &item).await {
+                if let Some(reporter) = reporter {
+                    reporter.add(size);
+                }
+                return Ok(());
             }
             send_plan_file(sftp, &item, peer, reporter, files_track)
                 .await
@@ -4071,7 +4463,11 @@ async fn send_plan(
                     } else {
                         anyhow::anyhow!("{verb} {}: {e}", item.remote)
                     }
-                })
+                })?;
+            if let (Some(checkpoint), Some(stamp)) = (checkpoint, item.stamp) {
+                checkpoint.note_finished(item.remote, stamp);
+            }
+            Ok(())
         })
         .buffer_unordered(concurrency);
 
@@ -4091,6 +4487,20 @@ async fn send_plan(
         Some(e) => Err(e),
         None => Ok(plan.skipped_links),
     }
+}
+
+/// The size of a file that arrived in an earlier run, has not changed since, and is still there.
+async fn size_if_uploaded(
+    sftp: &SftpSession,
+    checkpoint: Option<&TransferCheckpoint>,
+    item: &UploadItem,
+) -> Option<u64> {
+    let stamp = item.stamp?;
+    if !checkpoint?.is_finished(&item.remote, item.stamp) {
+        return None;
+    }
+    let meta = sftp.metadata(item.remote.as_str()).await.ok()?;
+    (meta.file_type().is_file() && meta.size == Some(stamp.size)).then_some(stamp.size)
 }
 
 /// Make `path` a folder on the server. One that is already there is fine: a
@@ -4145,6 +4555,7 @@ async fn relay_file(
         sftp,
         &mut UploadSource::Relay(&chunk_rx),
         remote,
+        None,
         reporter,
         Some(track),
     )
@@ -4160,6 +4571,18 @@ enum UploadSource<'a> {
 impl UploadSource<'_> {
     fn is_relay(&self) -> bool {
         matches!(self, Self::Relay(_))
+    }
+
+    async fn skip_to(&mut self, offset: u64) -> anyhow::Result<()> {
+        use tokio::io::AsyncSeekExt as _;
+
+        let Self::File(file, path) = self else {
+            anyhow::bail!("a copy between servers cannot go on halfway");
+        };
+        file.seek(std::io::SeekFrom::Start(offset))
+            .await
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("seek {}: {e}", path.display()))
     }
 
     /// Put the next bytes into `buf` and return how many; 0 at the end.
@@ -4297,8 +4720,13 @@ async fn upload_file_streaming(
     let mut local_file = tokio::fs::File::open(local)
         .await
         .map_err(|e| anyhow::anyhow!("open {}: {e}", local.display()))?;
+    let stamp = local_file
+        .metadata()
+        .await
+        .ok()
+        .and_then(|meta| SourceStamp::local(&meta));
     let mut source = UploadSource::File(&mut local_file, local);
-    upload_from(sftp, &mut source, remote, reporter, track).await
+    upload_from(sftp, &mut source, remote, stamp, reporter, track).await
 }
 
 /// Write everything `source` yields to `remote`, through a part file when
@@ -4307,33 +4735,154 @@ async fn upload_from(
     sftp: &SftpSession,
     source: &mut UploadSource<'_>,
     remote: &str,
+    stamp: Option<SourceStamp>,
     reporter: Option<&TransferReporter<'_>>,
     track: Option<&TransferTrack>,
 ) -> anyhow::Result<()> {
+    let checkpoint = track.and_then(|t| t.checkpoint.as_ref());
     match remote_write_plan(sftp, remote).await? {
         RemoteWrite::InPlace(path) => {
+            if let Some(checkpoint) = checkpoint {
+                discard_part(sftp, checkpoint).await;
+            }
+            let track = track.map(TransferTrack::without_pause);
             let remote_file = sftp.create(path.as_str()).await?;
-            copy_to_remote(source, remote_file, reporter, track)
+            copy_to_remote(source, remote_file, 0, reporter, track.as_ref())
                 .await
                 .map(|_written| ())
         }
         RemoteWrite::ViaPart(target) => {
-            upload_via_part(sftp, source, &target, reporter, track).await
+            if let Some(checkpoint) = checkpoint {
+                if resume_upload(sftp, source, &target, stamp, checkpoint, reporter, track).await? {
+                    return Ok(());
+                }
+                discard_part(sftp, checkpoint).await;
+            }
+            upload_via_part(sftp, source, &target, stamp, reporter, track).await
         }
     }
+}
+
+/// Send only what the server has not confirmed. False when there is nothing safe to go on with.
+async fn resume_upload(
+    sftp: &SftpSession,
+    source: &mut UploadSource<'_>,
+    target: &RemoteTarget,
+    stamp: Option<SourceStamp>,
+    checkpoint: &TransferCheckpoint,
+    reporter: Option<&TransferReporter<'_>>,
+    track: Option<&TransferTrack>,
+) -> anyhow::Result<bool> {
+    use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
+
+    let Some(record) = checkpoint.part() else {
+        return Ok(false);
+    };
+    let TransferTarget::Remote(part) = &record.part else {
+        return Ok(false);
+    };
+    if Some(record.stamp) != stamp || record.target != TransferTarget::Remote(target.path.clone()) {
+        tracing::info!(remote = %target.path, "the upload cannot go on, starting over");
+        return Ok(false);
+    }
+    let Some(mut part_file) = reopen_remote_part(sftp, part, record.min_len).await? else {
+        return Ok(false);
+    };
+    if !keep_remote_owner(&part_file, target.owner).await {
+        let _ = part_file.shutdown().await;
+        return Ok(false);
+    }
+    let offset = record.done();
+    source.skip_to(offset).await?;
+    part_file.seek(std::io::SeekFrom::Start(offset)).await?;
+    tracing::info!(remote = %target.path, offset, "upload goes on");
+    if let Some(reporter) = reporter {
+        reporter.add(offset);
+    }
+    let written = copy_to_remote(source, part_file, offset, reporter, track).await?;
+
+    let part_size = sftp.metadata(part.as_str()).await?.size;
+    let UploadSource::File(_, local) = source else {
+        return Ok(false);
+    };
+    let is_same_source = tokio::fs::metadata(local)
+        .await
+        .is_ok_and(|meta| SourceStamp::local(&meta) == stamp);
+    if checkpoint.take_part().is_none() {
+        return Err(anyhow::Error::new(TransferCanceled));
+    }
+    if !is_same_source || part_size != Some(offset + written) {
+        let _ = sftp.remove_file(part.as_str()).await;
+        anyhow::ensure!(is_same_source, "the file changed during the upload");
+        anyhow::bail!("the copy on the server has a wrong size");
+    }
+    publish_remote_part(sftp, part, target).await?;
+    Ok(true)
+}
+
+/// `None` when the part file is gone or shorter than what was confirmed. No answer is an error, so
+/// that a second lost connection does not throw the progress away.
+async fn reopen_remote_part(
+    sftp: &SftpSession,
+    part: &str,
+    min_len: u64,
+) -> anyhow::Result<Option<russh_sftp::client::fs::File>> {
+    use russh_sftp::protocol::OpenFlags;
+
+    let meta = match sftp.symlink_metadata(part).await {
+        Ok(meta) => meta,
+        Err(e) if is_server_answer(&e) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if !meta.file_type().is_file() || meta.size.is_none_or(|size| size < min_len) {
+        return Ok(None);
+    }
+    match sftp.open_with_flags(part, OpenFlags::WRITE).await {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if is_server_answer(&e) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Always a new file: a worker that lost its connection may still write to an old one, and a link
+/// left under this name would lead elsewhere. As private as the file it will replace.
+async fn create_remote_part(
+    sftp: &SftpSession,
+    part: &str,
+    permissions: Option<u32>,
+) -> Result<russh_sftp::client::fs::File, russh_sftp::client::error::Error> {
+    use russh_sftp::protocol::{FileAttributes, OpenFlags};
+
+    let mut attrs = FileAttributes::empty();
+    attrs.permissions = permissions.map(|mode| mode & 0o777 | 0o600);
+    let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
+    if let Ok(file) = sftp
+        .open_with_flags_and_attributes(part, flags, attrs.clone())
+        .await
+    {
+        return Ok(file);
+    }
+    let _ = sftp.remove_file(part).await;
+    sftp.open_with_flags_and_attributes(part, flags, attrs)
+        .await
 }
 
 async fn upload_via_part(
     sftp: &SftpSession,
     source: &mut UploadSource<'_>,
     target: &RemoteTarget,
+    stamp: Option<SourceStamp>,
     reporter: Option<&TransferReporter<'_>>,
     track: Option<&TransferTrack>,
 ) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt as _;
 
-    let part = format!("{}{PART_SUFFIX}", target.path);
-    let mut part_file = match sftp.create(part.as_str()).await {
+    let resumable = track.and_then(|t| t.checkpoint.as_ref()).zip(stamp);
+    let part = match resumable {
+        Some(_) => format!("{}{}", target.path, resumable_part_suffix()),
+        None => format!("{}{PART_SUFFIX}", target.path),
+    };
+    let mut part_file = match create_remote_part(sftp, &part, target.permissions).await {
         Ok(file) => file,
         // The folder takes no new files (or the name is too long), but the
         // target may still be writable in place.
@@ -4353,7 +4902,15 @@ async fn upload_via_part(
         let _ = sftp.remove_file(part.as_str()).await;
         return upload_in_place(sftp, source, target, reporter, track).await;
     }
-    if let Err(e) = copy_to_remote(source, part_file, reporter, track).await {
+    if let Some((checkpoint, stamp)) = resumable {
+        let [target, part] = [&target.path, &part].map(|p| TransferTarget::Remote(p.clone()));
+        let missing = std::iter::once(0..stamp.size).collect();
+        checkpoint.begin_part(PartRecord::new(stamp, target, part, missing));
+        copy_to_remote(source, part_file, 0, reporter, track).await?;
+        if checkpoint.take_part().is_none() {
+            return Err(anyhow::Error::new(TransferCanceled));
+        }
+    } else if let Err(e) = copy_to_remote(source, part_file, 0, reporter, track).await {
         let _ = sftp.remove_file(part.as_str()).await;
         return Err(e);
     }
@@ -4406,11 +4963,13 @@ async fn upload_in_place(
     reporter: Option<&TransferReporter<'_>>,
     track: Option<&TransferTrack>,
 ) -> anyhow::Result<()> {
+    let track = track.map(TransferTrack::without_pause);
+    let track = track.as_ref();
     if source.is_relay() && target.is_existing {
         return overwrite_in_place(sftp, source, target, reporter, track).await;
     }
     let remote_file = sftp.create(target.path.as_str()).await?;
-    let result = copy_to_remote(source, remote_file, reporter, track).await;
+    let result = copy_to_remote(source, remote_file, 0, reporter, track).await;
     // A half-written new file would look like a complete upload.
     if result.is_err() && !target.is_existing {
         let _ = sftp.remove_file(target.path.as_str()).await;
@@ -4431,7 +4990,7 @@ async fn overwrite_in_place(
 
     let path = target.path.as_str();
     let remote_file = sftp.open_with_flags(path, OpenFlags::WRITE).await?;
-    let written = copy_to_remote(source, remote_file, reporter, track).await?;
+    let written = copy_to_remote(source, remote_file, 0, reporter, track).await?;
     if !has_old_tail(target.size, written) {
         return Ok(());
     }
@@ -4448,10 +5007,11 @@ fn has_old_tail(old_size: Option<u64>, written: u64) -> bool {
     old_size.is_none_or(|old_size| old_size > written)
 }
 
-/// Closes `remote_file`; returns how many bytes were written.
+/// Closes `remote_file`; returns how many bytes were written. Both sides already stand at `start`.
 async fn copy_to_remote(
     source: &mut UploadSource<'_>,
     mut remote_file: russh_sftp::client::fs::File,
+    start: u64,
     reporter: Option<&TransferReporter<'_>>,
     track: Option<&TransferTrack>,
 ) -> anyhow::Result<u64> {
@@ -4460,8 +5020,23 @@ async fn copy_to_remote(
     let write_slots = track.and_then(|t| t.write_slots.as_deref());
     let mut buf = vec![0u8; TRANSFER_CHUNK];
     let mut written = 0u64;
+    let recorded_size = track
+        .and_then(|t| t.checkpoint.as_ref()?.part())
+        .map(|record| record.stamp.size);
+    let note_confirmed = |offset: u64| {
+        if let (Some(track), Some(size)) = (track, recorded_size) {
+            track.note_done(size, offset);
+        }
+    };
     loop {
         if track.map(|t| t.canceled()).unwrap_or(false) {
+            // Only a flush makes the last writes certain.
+            if recorded_size.is_some() && track.is_some_and(TransferTrack::is_pausing) {
+                if remote_file.flush().await.is_ok() {
+                    note_confirmed(start + written);
+                }
+                let _ = remote_file.shutdown().await;
+            }
             return Err(anyhow::Error::new(TransferCanceled));
         }
         let n = source.fill(&mut buf, track).await?;
@@ -4479,6 +5054,7 @@ async fn copy_to_remote(
         };
         remote_file.write_all(&buf[..n]).await?;
         written += n as u64;
+        note_confirmed((start + written).saturating_sub(UNCONFIRMED_UPLOAD));
         if let Some(reporter) = reporter {
             reporter.add(n as u64);
         }
@@ -4813,6 +5389,9 @@ impl client::Handler for ClientHandler {
     }
 }
 
+#[cfg(all(test, unix))]
+mod resume_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4969,7 +5548,7 @@ mod tests {
         track: Option<&TransferTrack>,
     ) -> anyhow::Result<()> {
         let target = local_write_target(local).await?;
-        write_local_target(source, Vec::new(), &target, None, track).await
+        write_local_target(source, Vec::new(), &target, None, None, track).await
     }
 
     #[test]
@@ -5636,6 +6215,7 @@ mod tests {
         let item = |remote: &str, local: &str| UploadItem {
             from: UploadFrom::Local(root.join(local)),
             remote: remote.to_string(),
+            stamp: SourceStamp::local(&std::fs::metadata(root.join(local)).unwrap()),
         };
         assert_eq!(
             plan.files,
@@ -5710,6 +6290,7 @@ mod tests {
         let item = |source: &str, remote: &str| UploadItem {
             from: UploadFrom::Peer(source.to_string()),
             remote: remote.to_string(),
+            stamp: None,
         };
         assert_eq!(
             plan.files,

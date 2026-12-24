@@ -76,7 +76,7 @@ impl SshConnection {
 
 /// The script goes as base64 in one quoted word, so fish and csh never parse it and
 /// stdin stays free for the script. Older macOS decodes with `-D`, not `-d`.
-fn command_for(script: &str) -> String {
+pub(crate) fn command_for(script: &str) -> String {
     let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{PRELUDE}{script}"));
     format!(
         "sh -c 'flint_script=$(echo {encoded} | (base64 -d 2>/dev/null || base64 -D)) \
@@ -84,7 +84,7 @@ fn command_for(script: &str) -> String {
     )
 }
 
-pub(crate) async fn run<H: client::Handler>(
+pub(crate) async fn run<H: client::Handler + 'static>(
     handle: Rc<RwLock<client::Handle<H>>>,
     request: CommandRequest,
 ) {
@@ -94,23 +94,14 @@ pub(crate) async fn run<H: client::Handler>(
         deadline,
         mut reply,
     } = request;
-    let opening = async { handle.read().await.channel_open_session().await };
-    tokio::pin!(opening);
-    let opened = match tokio::time::timeout_at(deadline, &mut opening).await {
-        Ok(opened) => opened,
-        Err(_) => {
-            let _ = reply.send(Err(CommandError::TimedOut));
-            // A channel that opens after all would take one of the host's sessions for good.
-            if let Ok(late) = opening.await {
-                let _ = late.close().await;
-            }
+    let mut channel = match open_before(handle, deadline).await {
+        Some(Ok(channel)) => channel,
+        Some(Err(error)) => {
+            let _ = reply.send(Err(open_error(error)));
             return;
         }
-    };
-    let mut channel = match opened {
-        Ok(channel) => channel,
-        Err(error) => {
-            let _ = reply.send(Err(open_error(error)));
+        None => {
+            let _ = reply.send(Err(CommandError::TimedOut));
             return;
         }
     };
@@ -126,6 +117,24 @@ pub(crate) async fn run<H: client::Handler>(
     if let Some(result) = result {
         let _ = reply.send(result);
     }
+}
+
+/// `None` when the host did not answer in time.
+pub(crate) async fn open_before<H: client::Handler + 'static>(
+    handle: Rc<RwLock<client::Handle<H>>>,
+    deadline: Instant,
+) -> Option<Result<Channel<client::Msg>, russh::Error>> {
+    let mut opening = Box::pin(async move { handle.read().await.channel_open_session().await });
+    if let Ok(opened) = tokio::time::timeout_at(deadline, &mut opening).await {
+        return Some(opened);
+    }
+    // A channel that opens after all would take one of the host's sessions for good.
+    tokio::task::spawn_local(async move {
+        if let Ok(late) = opening.await {
+            let _ = late.close().await;
+        }
+    });
+    None
 }
 
 fn open_error(error: russh::Error) -> CommandError {
@@ -195,7 +204,7 @@ async fn collect(
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::io::Write as _;
@@ -262,6 +271,9 @@ mod tests {
         opened: usize,
         stdin: HashMap<ChannelId, mpsc::UnboundedSender<Vec<u8>>>,
         closed: Arc<AtomicUsize>,
+        /// Programs that hide those of this computer.
+        bin: Option<std::path::PathBuf>,
+        commands: Arc<AtomicUsize>,
     }
 
     #[async_trait]
@@ -287,7 +299,14 @@ mod tests {
             data: &[u8],
             session: &mut Session,
         ) -> Result<(), Self::Error> {
+            self.commands.fetch_add(1, Ordering::SeqCst);
+            let path = std::env::var("PATH")?;
+            let path = match &self.bin {
+                Some(bin) => format!("{}:{path}", bin.display()),
+                None => path,
+            };
             let mut child = tokio::process::Command::new("sh")
+                .env("PATH", path)
                 .args(["-c", std::str::from_utf8(data)?])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -305,13 +324,21 @@ mod tests {
             let handle = session.handle();
             tokio::spawn(async move {
                 let mut stdout = child.stdout.take().unwrap();
-                let mut buffer = vec![0; 16 * 1024];
-                while let Ok(count @ 1..) = stdout.read(&mut buffer).await {
-                    let _ = handle.data(channel, buffer[..count].to_vec().into()).await;
-                }
-                let mut errors = Vec::new();
-                let _ = child.stderr.take().unwrap().read_to_end(&mut errors).await;
-                let _ = handle.extended_data(channel, 1, errors.into()).await;
+                let mut stderr = child.stderr.take().unwrap();
+                let output = async {
+                    let mut buffer = vec![0; 16 * 1024];
+                    while let Ok(count @ 1..) = stdout.read(&mut buffer).await {
+                        let _ = handle.data(channel, buffer[..count].to_vec().into()).await;
+                    }
+                };
+                let errors = async {
+                    let mut buffer = vec![0; 16 * 1024];
+                    while let Ok(count @ 1..) = stderr.read(&mut buffer).await {
+                        let data = buffer[..count].to_vec().into();
+                        let _ = handle.extended_data(channel, 1, data).await;
+                    }
+                };
+                tokio::join!(output, errors);
                 let status = child.wait().await.unwrap();
                 // OpenSSH may send the status after EOF.
                 let _ = handle.eof(channel).await;
@@ -351,6 +378,8 @@ mod tests {
             _: &mut Session,
         ) -> Result<(), Self::Error> {
             self.closed.fetch_add(1, Ordering::SeqCst);
+            // As sshd does: the command gets the end of its input.
+            self.stdin.clear();
             Ok(())
         }
     }
@@ -358,6 +387,16 @@ mod tests {
     /// A connection to a server that allows `max_sessions` channels in all, and the
     /// count of channels the client closed.
     async fn connect(max_sessions: usize) -> (SshConnection, Arc<AtomicUsize>) {
+        let (connection, closed, _) = connect_with(max_sessions, None).await;
+        (connection, closed)
+    }
+
+    /// Also counts the commands that ran.
+    pub(crate) async fn connect_with(
+        max_sessions: usize,
+        bin: Option<std::path::PathBuf>,
+    ) -> (SshConnection, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let commands = Arc::new(AtomicUsize::new(0));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let closed = Arc::new(AtomicUsize::new(0));
@@ -366,6 +405,8 @@ mod tests {
             opened: 0,
             stdin: HashMap::new(),
             closed: closed.clone(),
+            bin,
+            commands: commands.clone(),
         };
         let config = Arc::new(russh::server::Config {
             keys: vec![russh::keys::key::KeyPair::generate_ed25519().unwrap()],
@@ -395,7 +436,7 @@ mod tests {
         let events = connection.subscribe_events();
         loop {
             match events.recv().await.unwrap() {
-                SshConnectionEvent::Connected => return (connection, closed),
+                SshConnectionEvent::Connected => return (connection, closed, commands),
                 SshConnectionEvent::HostKeyPrompt(prompt) => prompt.reply.send(true).unwrap(),
                 SshConnectionEvent::AuthFailed { error, .. } => panic!("{error}"),
                 _ => {}

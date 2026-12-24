@@ -9,6 +9,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
 use crate::term_emulator::TermEmulator;
+use crate::terminal_folder::{FolderTracker, ShellFolder};
 
 /// While the window cannot be seen (minimized, hidden or fully covered), workers keep feeding
 /// the emulator but stop copying the screen, and send one fresh copy when it shows again.
@@ -85,7 +86,7 @@ pub enum AppCursorShape {
     Underline,
 }
 
-/// Cursor shape, bell count and title, read beside the snapshots. Kept out of
+/// Cursor shape, bell count, title and folder, read beside the snapshots. Kept out of
 /// `TermSnapshot` and `ShellEvent` so front ends that build or match those
 /// need no change.
 #[derive(Default)]
@@ -93,10 +94,12 @@ pub(crate) struct ShellSignals {
     cursor_shape: AtomicU8,
     bells: AtomicU64,
     title: Mutex<String>,
+    folder: Mutex<ShellFolder>,
 }
 
 impl ShellSignals {
-    fn store_from(&self, emulator: &mut TermEmulator) {
+    /// `output` is what the emulator has just been given.
+    fn store_from(&self, emulator: &mut TermEmulator, tracker: &mut FolderTracker, output: &[u8]) {
         let shape = match emulator.app_cursor_shape() {
             None => 0,
             Some(AppCursorShape::Block) => 1,
@@ -105,7 +108,13 @@ impl ShellSignals {
         };
         self.cursor_shape.store(shape, Ordering::Relaxed);
         self.bells.store(emulator.bell_count(), Ordering::Relaxed);
-        if let Some(title) = emulator.take_title() {
+        let title = emulator.take_title();
+        if let Some(folder) = tracker.update(output, title.as_deref()) {
+            if let Ok(mut current) = self.folder.lock() {
+                *current = folder;
+            }
+        }
+        if let Some(title) = title {
             if let Ok(mut current) = self.title.lock() {
                 *current = title;
             }
@@ -155,6 +164,12 @@ impl ShellHandle {
     pub fn title(&self) -> Option<String> {
         let title = self.signals.title.lock().ok()?;
         (!title.is_empty()).then(|| title.clone())
+    }
+
+    /// What the shell last told about the folder it is in.
+    pub fn folder(&self) -> ShellFolder {
+        let folder = self.signals.folder.lock();
+        folder.map(|folder| folder.clone()).unwrap_or_default()
     }
 
     /// A hidden tab stops copying the screen, like a hidden window, and gets
@@ -540,6 +555,7 @@ pub(crate) async fn run_shell(
         event_tx,
     } = &mut screen;
     let emulator = emulator.insert(TermEmulator::new(initial_rows, initial_cols));
+    let mut folder_tracker = FolderTracker::default();
     let mut window_visibility = IS_WINDOW_VISIBLE.subscribe();
     let mut is_snapshot_stale = false;
     // Output came in that the UI has not seen yet; the timer sends it.
@@ -628,11 +644,15 @@ pub(crate) async fn run_shell(
             event = link.recv_until(emulator.sync_deadline()) => {
                 match event {
                     LinkEvent::Output(_) | LinkEvent::SyncExpired => {
+                        let mut output = Vec::new();
                         match event {
-                            LinkEvent::Output(data) => emulator.advance(&data),
+                            LinkEvent::Output(data) => {
+                                emulator.advance(&data);
+                                output = data;
+                            }
                             _ => emulator.end_sync(),
                         }
-                        signals.store_from(emulator);
+                        signals.store_from(emulator, &mut folder_tracker, &output);
                         let replies = emulator.take_replies();
                         if !replies.is_empty() {
                             if let Err(e) = link.send(replies.as_slice()).await {

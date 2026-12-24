@@ -58,7 +58,7 @@ fn query_color(index: usize) -> Option<Rgb> {
     Some(Rgb { r, g, b })
 }
 
-const MAX_TITLE_CHARS: usize = 100;
+pub(crate) const MAX_TITLE_CHARS: usize = 100;
 
 /// Most marks drawn on one character. A program can pile up any number, and every
 /// snapshot would copy them.

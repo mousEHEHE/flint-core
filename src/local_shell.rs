@@ -323,6 +323,20 @@ mod tests {
     }
 
     #[test]
+    fn a_shell_tells_its_folder() {
+        use crate::terminal_folder::ShellFolder;
+
+        let shell = sh();
+        assert_eq!(shell.folder(), ShellFolder::Unknown);
+        send(
+            &shell,
+            "printf '\\033]7;file://web/a%%20b\\033\\\\do%s\\n' ne\n",
+        );
+        screen_with(&shell, "done", std::time::Duration::from_secs(10));
+        assert_eq!(shell.folder(), ShellFolder::Path("/a b".into()));
+    }
+
+    #[test]
     fn a_resize_reaches_the_programs_in_the_terminal() {
         let sh = alacritty_terminal::tty::Shell::new("/bin/sh".into(), Vec::new());
         let shell = open_with_shell(24, 80, None, Some(sh)).unwrap();
