@@ -1,6 +1,8 @@
 //! Vault side of sync: the account, what the server already has, records as server items.
 //! No network: the caller sends what `begin_sync` gives and passes answers to `finish_round`.
 
+pub mod trash;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -14,11 +16,15 @@ use super::format::{
     Snippet, SshKey, Tag, VaultPayload,
 };
 use super::{crypto, AuthMethod, NewVaultKeys, VaultError, VaultManager};
+use trash::TrashReason;
 
 /// The server refuses a larger item, and one refused item fails its whole batch.
 pub const MAX_ITEM_BYTES: usize = 64 * 1024;
 
 const ITEM_FORMAT: u8 = 1;
+/// Raise it when a record gets a new field, and name the field in `as_first_format` and
+/// `fill_dropped_fields`: every device then reads its vaults again for what it had dropped.
+const RECORD_FORMAT: u32 = 1;
 const ITEM_KEY_PURPOSE: &str = "flint items v1";
 const AUTH_KEY_PURPOSE: &str = "flint auth v1";
 const RECOVERY_AUTH_KEY_PURPOSE: &str = "flint recovery auth v1";
@@ -71,7 +77,7 @@ pub struct SyncState {
     team_vaults: BTreeMap<Uuid, TeamVault>,
     /// Record id to team vault id. A record not listed is personal.
     #[serde(default)]
-    shared: BTreeMap<Uuid, Uuid>,
+    pub(super) shared: BTreeMap<Uuid, Uuid>,
     /// Invite links made on this device. Only it can check who used them.
     #[serde(default)]
     pub invites: BTreeMap<Uuid, InviteSecret>,
@@ -91,7 +97,7 @@ impl SyncState {
             github_login,
             session_token: Some(session_token),
             vault_id,
-            personal: Ledger::default(),
+            personal: Ledger::new(),
             pending_recovery: None,
             key_seed: None,
             teams: BTreeMap::new(),
@@ -129,6 +135,32 @@ struct Ledger {
     /// Every server change up to this revision has been applied here.
     cursor: u64,
     items: BTreeMap<Uuid, SyncedItem>,
+    /// The `RECORD_FORMAT` of the build that read the items. Only on this device.
+    #[serde(default)]
+    format: u32,
+}
+
+impl Ledger {
+    fn new() -> Self {
+        Self {
+            format: RECORD_FORMAT,
+            ..Self::default()
+        }
+    }
+
+    /// Read by a build that knew other fields: pulled again from the start, and nothing is sent
+    /// before that, as it would go out without the fields that build dropped.
+    fn is_outdated(&self) -> bool {
+        self.format != RECORD_FORMAT
+    }
+
+    fn pull_from(&self) -> u64 {
+        if self.is_outdated() {
+            0
+        } else {
+            self.cursor
+        }
+    }
 }
 
 /// A team this account is in. All but `name` and `logins` comes from the signed roster;
@@ -250,6 +282,41 @@ enum Record {
 impl Record {
     fn hash(&self) -> [u8; 32] {
         Sha256::digest(self.to_cbor()).into()
+    }
+
+    /// Only a system detected, or a host key trusted, since the version with `known_hash`: the
+    /// app writes those by itself on a first connect, so losing them loses no edit.
+    fn is_automatic_change(&self, known_hash: Option<[u8; 32]>) -> bool {
+        let Record::Entry(entry) = self else {
+            return false;
+        };
+        let without = |os: bool, host_key: bool| {
+            let mut entry = entry.clone();
+            entry.os = entry.os.filter(|_| !os);
+            entry.host_key_fingerprint = entry.host_key_fingerprint.filter(|_| !host_key);
+            Some(Record::Entry(entry).hash())
+        };
+        [(true, false), (false, true), (true, true)]
+            .into_iter()
+            .any(|(os, host_key)| without(os, host_key) == known_hash)
+    }
+
+    /// The secret of one-time codes is one person's: a team never gets it.
+    fn drop_code_secret(&mut self) {
+        if let Record::Entry(entry) = self {
+            entry.totp = None;
+        }
+    }
+
+    /// This record as a build of format 0 kept it.
+    fn as_first_format(&self) -> Record {
+        let mut record = self.clone();
+        if let Record::Entry(entry) = &mut record {
+            entry.color = None;
+            entry.totp = None;
+            entry.is_tmux = false;
+        }
+        record
     }
 
     fn kind(&self) -> &'static str {
@@ -522,8 +589,10 @@ impl VaultPayload {
     fn updated_at(&self, id: Uuid) -> Option<i64> {
         let key = self.keys.iter().find(|key| key.id == id);
         let entry = self.entries.iter().find(|entry| entry.id == id);
+        let snippet = self.snippets.iter().find(|snippet| snippet.id == id);
         key.map(|key| key.updated_at)
             .or_else(|| entry.map(|entry| entry.updated_at))
+            .or_else(|| snippet.map(|snippet| snippet.updated_at))
     }
 
     /// Whether a folder or tag is still in use here.
@@ -558,6 +627,21 @@ impl VaultPayload {
         sidebar.recent = newest_opens(sidebar.recent);
         let is_empty = sidebar.layout.is_none() && sidebar.recent.is_empty();
         (!is_empty).then_some(Record::Sidebar(sidebar))
+    }
+
+    /// A host edited here may lack what an older build dropped from it. Returns whether it did.
+    fn fill_dropped_fields(&mut self, theirs: &Record) -> bool {
+        let Record::Entry(theirs) = theirs else {
+            return false;
+        };
+        let Some(mine) = self.entries.iter_mut().find(|e| e.id == theirs.id) else {
+            return false;
+        };
+        let before = (mine.color, mine.totp.clone(), mine.is_tmux);
+        mine.color = mine.color.or(theirs.color);
+        mine.totp = mine.totp.take().or_else(|| theirs.totp.clone());
+        mine.is_tmux |= theirs.is_tmux;
+        before != (mine.color, mine.totp.clone(), mine.is_tmux)
     }
 
     fn put_record(&mut self, record: Record) {
@@ -640,6 +724,9 @@ fn outgoing(
     item_key: &[u8; 32],
 ) -> Vec<OutgoingChange> {
     let mut changes = Vec::new();
+    if ledger.is_outdated() {
+        return changes;
+    }
     for (id, record) in records {
         let known = ledger.items.get(id);
         let hash = record.hash();
@@ -695,10 +782,11 @@ pub fn reseal_item(
 ) -> (Vec<u8>, bool) {
     let old_item_key = crypto::derive_subkey(old_key, ITEM_KEY_PURPOSE);
     let new_item_key = crypto::derive_subkey(new_key, ITEM_KEY_PURPOSE);
-    let record = Record::open(&old_item_key, id, blob).unwrap_or_else(|| {
+    let mut record = Record::open(&old_item_key, id, blob).unwrap_or_else(|| {
         tracing::warn!(%id, "an item does not open under the old team key and is dropped");
         Record::Deleted
     });
+    record.drop_code_secret();
     let is_deleted = is_deleted || matches!(record, Record::Deleted);
     (record.seal(&new_item_key, id), is_deleted)
 }
@@ -922,7 +1010,7 @@ impl VaultManager {
             session_token: session_token.clone(),
             vault_id: state.vault_id,
             key_version: 1,
-            cursor: state.personal.cursor,
+            cursor: state.personal.pull_from(),
             changes: outgoing(
                 &state.personal,
                 &self.payload.records_in(None),
@@ -934,7 +1022,7 @@ impl VaultManager {
                 session_token: session_token.clone(),
                 vault_id: *vault_id,
                 key_version: vault.key_version,
-                cursor: vault.ledger.cursor,
+                cursor: vault.ledger.pull_from(),
                 changes: outgoing(
                     &vault.ledger,
                     &self.payload.records_in(Some(*vault_id)),
@@ -978,7 +1066,7 @@ impl VaultManager {
         let Some(ledger) = state.ledger_mut(result.vault_id) else {
             return Ok((0, None));
         };
-        if ledger.cursor != result.started_at {
+        if ledger.pull_from() != result.started_at {
             return Ok((0, None));
         }
         // Items under a key we lack cannot be read, and skipping them loses them. Catch up first.
@@ -992,16 +1080,22 @@ impl VaultManager {
             return Ok((0, None));
         }
         let mut ledger = std::mem::take(ledger);
+        let is_second_read = ledger.is_outdated();
+        if is_second_read {
+            // All in one answer, so an interrupted one never gets here.
+            ledger.cursor = 0;
+            ledger.format = RECORD_FORMAT;
+        }
         let item_key = self.item_key(team_key.as_ref().map(|(key, _)| key));
 
         let mut changed = 0;
         let mut held = Vec::new();
         for item in result.pulled {
-            if ledger
-                .items
-                .get(&item.id)
-                .is_some_and(|known| known.rev >= item.rev)
-            {
+            let is_known = ledger.items.get(&item.id).is_some_and(|known| {
+                let is_read_again = is_second_read && !item.is_deleted && known.rev == item.rev;
+                known.rev >= item.rev && !is_read_again
+            });
+            if is_known {
                 continue; // our own change coming back
             }
             if self.lives_elsewhere(&ledger, scope, &item) {
@@ -1009,7 +1103,7 @@ impl VaultManager {
                 held.push(item);
                 continue;
             }
-            if self.take_in(&mut ledger, scope, &item_key, &item) {
+            if self.take_in(&mut ledger, scope, &item_key, &item, is_second_read) {
                 changed += 1;
             }
         }
@@ -1036,7 +1130,7 @@ impl VaultManager {
 
         self.put_back(result.vault_id, ledger);
         // Most rounds bring nothing new, and a save flushes the disk.
-        if changed > 0 || has_pushed || started_at != result.started_at {
+        if changed > 0 || has_pushed || is_second_read || started_at != result.started_at {
             self.save()?;
         }
         let held = (!held.is_empty()).then(|| SyncResult {
@@ -1088,6 +1182,7 @@ impl VaultManager {
         scope: Option<Uuid>,
         item_key: &[u8; 32],
         item: &PulledItem,
+        is_second_read: bool,
     ) -> bool {
         let Some(mut theirs) = Record::open(item_key, item.id, &item.blob) else {
             tracing::warn!(id = %item.id, "skipping a synced item this build cannot read");
@@ -1110,6 +1205,9 @@ impl VaultManager {
         {
             skip(ledger, item);
             return false;
+        }
+        if scope.is_some() {
+            theirs.drop_code_secret();
         }
         let mine = self.payload.record(item.id);
         let home = self
@@ -1147,6 +1245,8 @@ impl VaultManager {
                 return false;
             }
             ledger.items.remove(&item.id);
+            self.payload
+                .keep_in_trash(item.id, TrashReason::DeletedElsewhere);
             self.payload.remove_record(item.id);
             if let Some(state) = &mut self.payload.sync {
                 state.shared.remove(&item.id);
@@ -1170,7 +1270,13 @@ impl VaultManager {
         let has_left = home != scope && known_hash.is_some();
         // A known version under a new revision, as after a new vault key: not edited there,
         // so any change here, a deletion too, is sent on top.
-        let is_unchanged_there = known_hash == Some(theirs.hash());
+        // The version an older build read here, only without the fields it did not know.
+        let is_read_again = is_second_read
+            && ledger.items.get(&item.id).is_some_and(|known| {
+                known.rev == item.rev || known.hash == theirs.as_first_format().hash()
+            });
+        let is_unchanged_there =
+            known_hash == Some(theirs.hash()) || (is_read_again && mine.is_none());
         if has_left || is_unchanged_there {
             ledger.items.insert(
                 item.id,
@@ -1183,7 +1289,7 @@ impl VaultManager {
         }
         let is_edited_here = mine.as_ref().map(Record::hash) != known_hash;
         if let (true, Some(Record::Sidebar(my_sidebar)), Record::Sidebar(their_sidebar)) =
-            (is_edited_here, &mine, &theirs)
+            (is_edited_here && !is_read_again, &mine, &theirs)
         {
             let merged = Record::Sidebar(merge_sidebar(my_sidebar, their_sidebar));
             // Not all in theirs: keep the merge, and the next round sends it on top.
@@ -1199,12 +1305,20 @@ impl VaultManager {
                 return true;
             }
         }
+        // An edit on top of the version read again is newer, whatever its kind.
         let keeps_mine = mine
             .as_ref()
-            .is_some_and(|mine| is_edited_here && mine.is_newer_than(&theirs));
+            .is_some_and(|mine| is_edited_here && (is_read_again || mine.is_newer_than(&theirs)));
         let is_same_content = mine.as_ref().map(Record::hash) == Some(theirs.hash());
         if is_edited_here && !keeps_mine && mine.is_some() && !is_same_content {
             tracing::warn!(id = %item.id, kind = theirs.kind(), "a local edit gives way to the server's version");
+            let is_automatic = mine
+                .as_ref()
+                .is_some_and(|mine| mine.is_automatic_change(known_hash));
+            if !is_automatic {
+                self.payload
+                    .keep_in_trash(item.id, TrashReason::ReplacedElsewhere);
+            }
         }
         if keeps_mine {
             // Ours now differs from the noted version, so the next round sends it on top.
@@ -1215,7 +1329,7 @@ impl VaultManager {
                     hash: theirs.hash(),
                 },
             );
-            return false;
+            return is_second_read && self.payload.fill_dropped_fields(&theirs);
         }
 
         let is_news_of_a_team = self.is_news_of_a_team(&theirs);
@@ -1229,6 +1343,7 @@ impl VaultManager {
                 None => state.shared.remove(&item.id),
             };
         }
+        self.payload.forget_if_back(item.id);
         // Hash as stored, not as received: dropped unknown fields must not read as a local edit.
         if let Some(stored) = self.payload.record(item.id) {
             ledger.items.insert(
@@ -1335,7 +1450,7 @@ impl VaultManager {
                         team_id: team.team_id,
                         key: key.key,
                         key_version: key.key_version,
-                        ledger: Ledger::default(),
+                        ledger: Ledger::new(),
                     });
                 vault.key = key.key;
                 vault.key_version = key.key_version;
@@ -1391,6 +1506,7 @@ impl VaultManager {
             copies.insert(copy_id);
         }
         self.drop_team_options_of(&copies);
+        self.payload.trim_trash();
         self.save()
     }
 
@@ -1582,7 +1698,15 @@ impl VaultManager {
         Some(team.vault_label(vault_id))
     }
 
-    /// Put a host and its login key into a team vault. A host in another vault leaves it.
+    /// For a host about to be stored: a team's never holds this person's code secret.
+    pub(super) fn drop_team_secret(&self, entry: &mut ServerEntry) {
+        if self.is_team_record(entry.id) {
+            entry.totp = None;
+        }
+    }
+
+    /// Put a host and its login key into a team vault. A host in another vault leaves it, and
+    /// its code secret goes.
     pub fn share_entry(&mut self, entry_id: Uuid, vault_id: Uuid) -> Result<(), VaultError> {
         let entry = self.get_entry(entry_id)?;
         let Some(state) = &mut self.payload.sync else {
@@ -1592,6 +1716,7 @@ impl VaultManager {
             return Ok(());
         }
         state.shared.insert(entry_id, vault_id);
+        self.entry_mut(entry_id)?.totp = None;
         if let AuthMethod::PrivateKey { key_id } = entry.auth {
             self.bring_key(entry_id, key_id, vault_id);
         }
@@ -1714,9 +1839,12 @@ impl VaultManager {
         self.drop_team_options_of(&leaving);
         let old_signed_out = self.payload.signed_out.take();
         let old_sync = self.payload.sync.replace(registration.state);
+        let old_trash = self.payload.trash.clone();
+        self.payload.trim_trash();
 
         let saved = self.save();
         if saved.is_err() {
+            self.payload.trash = old_trash;
             self.enc_dek_by_recovery = old_recovery;
             self.payload.sync = old_sync;
             self.payload.signed_out = old_signed_out;
@@ -1755,6 +1883,8 @@ impl VaultManager {
         let old_recovery =
             std::mem::replace(&mut self.enc_dek_by_recovery, account.enc_dek_by_recovery);
         let old_sync = self.payload.sync.replace(state);
+        let old_trash = self.payload.trash.clone();
+        self.payload.trim_trash();
         // In place: the box's page is locked against swapping.
         *self.dek = *account.dek;
 
@@ -1767,6 +1897,7 @@ impl VaultManager {
             self.enc_dek_by_recovery = old_recovery;
             self.payload.sync = old_sync;
             self.payload.signed_out = old_signed_out;
+            self.payload.trash = old_trash;
         }
         saved
     }
@@ -1849,6 +1980,9 @@ impl VaultManager {
 
 #[cfg(test)]
 mod tests {
+    mod trash;
+    mod upgrade;
+
     use secrecy::SecretString;
 
     use super::*;
@@ -1886,6 +2020,9 @@ mod tests {
     fn host(label: &str) -> ServerEntry {
         ServerEntry {
             proxy_command: None,
+            color: None,
+            totp: None,
+            is_tmux: false,
             forward_agent: false,
             id: Uuid::new_v4(),
             label: label.into(),
@@ -1911,6 +2048,15 @@ mod tests {
         }
     }
 
+    impl PulledItem {
+        fn copy(&self) -> Self {
+            Self {
+                blob: self.blob.clone(),
+                ..*self
+            }
+        }
+    }
+
     /// A server that accepts everything, for moving changes between vaults.
     #[derive(Default)]
     struct FakeServer {
@@ -1930,13 +2076,7 @@ mod tests {
                 .items
                 .values()
                 .filter(|item| item.rev > job.cursor)
-                .map(|item| PulledItem {
-                    id: item.id,
-                    rev: item.rev,
-                    key_version: 1,
-                    is_deleted: item.is_deleted,
-                    blob: item.blob.clone(),
-                })
+                .map(PulledItem::copy)
                 .collect();
             pulled.sort_by_key(|item| item.rev);
             let cursor = self.latest_rev;
@@ -1945,7 +2085,9 @@ mod tests {
             for change in &job.changes {
                 let current_rev = self.items.get(&change.id).map_or(0, |item| item.rev);
                 if current_rev != change.base_rev {
-                    continue; // a conflict: the pull of the next round settles it
+                    // A conflict: the server answers with its version.
+                    pulled.extend(self.items.get(&change.id).map(PulledItem::copy));
+                    continue;
                 }
                 self.latest_rev += 1;
                 self.items.insert(
@@ -2205,6 +2347,38 @@ mod tests {
         };
         assert!(forwards(&own));
         assert!(!forwards(&shared));
+    }
+
+    #[test]
+    fn a_code_secret_goes_to_its_own_hop_and_never_to_a_team_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = synced_vault(&dir, "first.bin");
+        let (team, general) = (Uuid::new_v4(), Uuid::new_v4());
+        let (mut bastion, mut web, shared) = (host("bastion"), host("web"), host("shared"));
+        bastion.totp = Some("GEZDGNBVGY3TQOJQ".into());
+        web.jump_host = Some(bastion.id);
+        for entry in [&bastion, &web, &shared] {
+            vault.add_entry(entry.clone()).unwrap();
+        }
+        join_team(&mut vault, team, &[(general, None)]);
+        vault.share_entry(shared.id, general).unwrap();
+        // As a member with a changed build could send it.
+        vault.entry_mut(shared.id).unwrap().totp = Some("GEZDGNBVGY3TQOJQ".into());
+
+        let route_in = |vault: &VaultManager, entry: &ServerEntry| {
+            let entry = vault.get_entry(entry.id).unwrap();
+            crate::route::route_for(vault, &entry, crate::ssh::AuthCredential::Agent).unwrap()
+        };
+        let route = |entry: &ServerEntry| route_in(&vault, entry);
+        let through = route(&web);
+        assert!(through.jumps[0].totp.is_some());
+        assert!(through.target.totp.is_none());
+        assert!(route(&bastion).target.totp.is_some());
+        assert!(route(&shared).target.totp.is_none());
+
+        // An unusable text is no reason not to connect.
+        vault.entry_mut(bastion.id).unwrap().totp = Some("not base32!".into());
+        assert!(route_in(&vault, &bastion).target.totp.is_none());
     }
 
     #[test]

@@ -5,6 +5,7 @@
 use aes::Aes256;
 use cbc::cipher::{block_padding::NoPadding, BlockDecryptMut, KeyIvInit};
 use hmac::{Hmac, Mac};
+use russh::keys::ssh_key;
 use sha1::Sha1;
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
@@ -366,11 +367,10 @@ mod tests {
     }
 
     /// The public key blob of what the conversion gives, as russh reads it.
-    /// Not its name: russh names an RSA key after its signature, rsa-sha2-512.
     fn public_blob(pem: &str) -> String {
         use russh::keys::PublicKeyBase64 as _;
         let key = russh::keys::decode_secret_key(pem, None).unwrap();
-        key.clone_public_key().unwrap().public_key_base64()
+        key.public_key_base64()
     }
 
     #[test]
@@ -404,9 +404,10 @@ mod tests {
             // The private half belongs to it: russh, which signs in with it, makes a
             // signature that the public half checks.
             let key = russh::keys::decode_secret_key(&pem, None).unwrap();
-            let signature = key.sign_detached(b"test").unwrap();
-            let public = key.clone_public_key().unwrap();
-            assert!(public.verify_detached(b"test", signature.as_ref()), "{ppk}");
+            let hash = russh::keys::HashAlg::Sha512;
+            let signature = key.sign("test", hash, b"test").unwrap();
+            let verified = key.public_key().verify("test", b"test", &signature);
+            assert!(verified.is_ok(), "{ppk}");
         }
     }
 

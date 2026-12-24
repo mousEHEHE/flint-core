@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use russh::{client, Channel, ChannelMsg};
-use tokio::sync::{oneshot, RwLock};
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
@@ -77,7 +77,12 @@ impl SshConnection {
 /// The script goes as base64 in one quoted word, so fish and csh never parse it and
 /// stdin stays free for the script. Older macOS decodes with `-D`, not `-d`.
 pub(crate) fn command_for(script: &str) -> String {
-    let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{PRELUDE}{script}"));
+    sh_command(&format!("{PRELUDE}{script}"))
+}
+
+/// `command_for` that leaves the environment alone: what the script starts keeps it.
+pub(crate) fn sh_command(script: &str) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(script);
     format!(
         "sh -c 'flint_script=$(echo {encoded} | (base64 -d 2>/dev/null || base64 -D)) \
          && eval \"$flint_script\"'"
@@ -85,7 +90,7 @@ pub(crate) fn command_for(script: &str) -> String {
 }
 
 pub(crate) async fn run<H: client::Handler + 'static>(
-    handle: Rc<RwLock<client::Handle<H>>>,
+    handle: Rc<client::Handle<H>>,
     request: CommandRequest,
 ) {
     let CommandRequest {
@@ -121,10 +126,10 @@ pub(crate) async fn run<H: client::Handler + 'static>(
 
 /// `None` when the host did not answer in time.
 pub(crate) async fn open_before<H: client::Handler + 'static>(
-    handle: Rc<RwLock<client::Handle<H>>>,
+    handle: Rc<client::Handle<H>>,
     deadline: Instant,
 ) -> Option<Result<Channel<client::Msg>, russh::Error>> {
-    let mut opening = Box::pin(async move { handle.read().await.channel_open_session().await });
+    let mut opening = Box::pin(async move { handle.channel_open_session().await });
     if let Ok(opened) = tokio::time::timeout_at(deadline, &mut opening).await {
         return Some(opened);
     }
@@ -206,14 +211,13 @@ async fn collect(
 #[cfg(all(test, unix))]
 pub(crate) mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::io::Write as _;
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
-    use async_trait::async_trait;
-    use russh::server::{Auth, Handler, Msg, Session};
+    use russh::server::{Auth, ChannelOpenHandle, Handler, Msg, Session};
     use russh::ChannelId;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::sync::mpsc;
@@ -271,12 +275,13 @@ pub(crate) mod tests {
         opened: usize,
         stdin: HashMap<ChannelId, mpsc::UnboundedSender<Vec<u8>>>,
         closed: Arc<AtomicUsize>,
+        /// russh does not report the client's answer to a close of the server's own.
+        closed_ids: Arc<Mutex<HashSet<ChannelId>>>,
         /// Programs that hide those of this computer.
         bin: Option<std::path::PathBuf>,
         commands: Arc<AtomicUsize>,
     }
 
-    #[async_trait]
     impl Handler for TestServer {
         type Error = anyhow::Error;
 
@@ -287,10 +292,14 @@ pub(crate) mod tests {
         async fn channel_open_session(
             &mut self,
             _: Channel<Msg>,
+            reply: ChannelOpenHandle,
             _: &mut Session,
-        ) -> Result<bool, Self::Error> {
+        ) -> Result<(), Self::Error> {
             self.opened += 1;
-            Ok(self.opened <= self.max_sessions)
+            if self.opened <= self.max_sessions {
+                reply.accept().await;
+            }
+            Ok(())
         }
 
         async fn exec_request(
@@ -322,19 +331,20 @@ pub(crate) mod tests {
                 }
             });
             let handle = session.handle();
+            let (closed, closed_ids) = (self.closed.clone(), self.closed_ids.clone());
             tokio::spawn(async move {
                 let mut stdout = child.stdout.take().unwrap();
                 let mut stderr = child.stderr.take().unwrap();
                 let output = async {
                     let mut buffer = vec![0; 16 * 1024];
                     while let Ok(count @ 1..) = stdout.read(&mut buffer).await {
-                        let _ = handle.data(channel, buffer[..count].to_vec().into()).await;
+                        let _ = handle.data(channel, buffer[..count].to_vec()).await;
                     }
                 };
                 let errors = async {
                     let mut buffer = vec![0; 16 * 1024];
                     while let Ok(count @ 1..) = stderr.read(&mut buffer).await {
-                        let data = buffer[..count].to_vec().into();
+                        let data = buffer[..count].to_vec();
                         let _ = handle.extended_data(channel, 1, data).await;
                     }
                 };
@@ -346,6 +356,9 @@ pub(crate) mod tests {
                 let code = status.code().unwrap_or(255) as u32;
                 let _ = handle.exit_status_request(channel, code).await;
                 let _ = handle.close(channel).await;
+                if closed_ids.lock().unwrap().insert(channel) {
+                    closed.fetch_add(1, Ordering::SeqCst);
+                }
             });
             Ok(())
         }
@@ -374,10 +387,12 @@ pub(crate) mod tests {
 
         async fn channel_close(
             &mut self,
-            _: ChannelId,
+            channel: ChannelId,
             _: &mut Session,
         ) -> Result<(), Self::Error> {
-            self.closed.fetch_add(1, Ordering::SeqCst);
+            if self.closed_ids.lock().unwrap().insert(channel) {
+                self.closed.fetch_add(1, Ordering::SeqCst);
+            }
             // As sshd does: the command gets the end of its input.
             self.stdin.clear();
             Ok(())
@@ -405,13 +420,13 @@ pub(crate) mod tests {
             opened: 0,
             stdin: HashMap::new(),
             closed: closed.clone(),
+            closed_ids: Default::default(),
             bin,
             commands: commands.clone(),
         };
-        let config = Arc::new(russh::server::Config {
-            keys: vec![russh::keys::key::KeyPair::generate_ed25519().unwrap()],
-            ..Default::default()
-        });
+        let mut config = russh::server::Config::default();
+        config.keys = vec![crate::ssh::ed25519_key()];
+        let config = Arc::new(config);
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let session = russh::server::run_stream(config, stream, server)
@@ -429,6 +444,7 @@ pub(crate) mod tests {
                 username: "test".into(),
                 credential: AuthCredential::Password(Zeroizing::new("test".into())),
                 expected_host_key: None,
+                totp: None,
                 forward_agent: false,
             },
             proxy: None,

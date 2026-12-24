@@ -327,6 +327,9 @@ mod tests {
     fn host(label: &str) -> ServerEntry {
         ServerEntry {
             proxy_command: None,
+            color: None,
+            totp: None,
+            is_tmux: false,
             forward_agent: false,
             id: uuid::Uuid::new_v4(),
             label: label.into(),
@@ -450,6 +453,16 @@ mod tests {
         sync_once(&api, &mut second);
         sync_once(&api, &mut first);
         assert_eq!(labels(&first).len(), 1);
+
+        // Put back, the host goes on top of the deletion the server keeps, and stays.
+        let deleted = first.trash()[0].id;
+        first.restore_from_trash(deleted).unwrap();
+        sync_once(&api, &mut first);
+        sync_once(&api, &mut first);
+        assert!(!first.has_unsynced_changes());
+        sync_once(&api, &mut second);
+        assert_eq!(labels(&second), labels(&first));
+        assert_eq!(labels(&second).len(), 2);
 
         // A recovery on the first device reaches the account on the next sync.
         let first_path = dir.path().join("first.bin");

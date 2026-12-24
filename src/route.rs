@@ -5,6 +5,7 @@ use zeroize::Zeroizing;
 
 use crate::connection::ResolvedProxy;
 use crate::ssh::{self, AuthCredential, KeyIssue, SshHop, SshRoute};
+use crate::totp::TotpSecret;
 use crate::vault::{AuthMethod, ProxyKind, ServerEntry, VaultManager};
 
 /// Why the host's own credential needs the user before connecting.
@@ -69,10 +70,10 @@ pub fn route_for(
     // The chain ends with the target, whose credential the caller already has.
     let mut jumps = Vec::new();
     for bastion in chain.iter().take(chain.len().saturating_sub(1)) {
-        jumps.push(hop(bastion, bastion_credential(vault, bastion)?));
+        jumps.push(hop(vault, bastion, bastion_credential(vault, bastion)?));
     }
 
-    let mut target = hop(entry, credential);
+    let mut target = hop(vault, entry, credential);
     // Whoever controls a team host could turn this on and use every member's
     // agent, so a team host never gets it.
     target.forward_agent = entry.forward_agent && !vault.is_team_record(entry.id);
@@ -154,7 +155,7 @@ fn bastion_credential(vault: &VaultManager, entry: &ServerEntry) -> Result<AuthC
     }
 }
 
-fn hop(entry: &ServerEntry, credential: AuthCredential) -> SshHop {
+fn hop(vault: &VaultManager, entry: &ServerEntry, credential: AuthCredential) -> SshHop {
     SshHop {
         entry_id: entry.id.to_string(),
         label: entry.label.clone(),
@@ -163,6 +164,18 @@ fn hop(entry: &ServerEntry, credential: AuthCredential) -> SshHop {
         username: entry.username.clone(),
         credential,
         expected_host_key: entry.host_key_fingerprint.clone(),
+        totp: code_secret(vault, entry),
         forward_agent: entry.forward_agent,
     }
+}
+
+/// Never one that came with a team host: whoever edits that host could pick the secret.
+fn code_secret(vault: &VaultManager, entry: &ServerEntry) -> Option<TotpSecret> {
+    let text = entry.totp.as_deref()?;
+    if vault.is_team_record(entry.id) {
+        return None;
+    }
+    TotpSecret::parse(text)
+        .inspect_err(|reason| tracing::warn!(id = %entry.id, reason, "unusable code secret"))
+        .ok()
 }

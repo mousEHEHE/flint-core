@@ -1,17 +1,20 @@
 use russh::client;
+use russh::client::AuthResult;
 use russh::keys;
-use russh::keys::key::PublicKey;
-use russh::{Channel, ChannelId, ChannelMsg};
+use russh::keys::agent::AgentIdentity;
+use russh::keys::{HashAlg, PublicKey};
+use russh::{Channel, ChannelMsg, MethodKind};
 use russh_sftp::client::SftpSession;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-use crate::agent_forward::AgentEvent;
 use crate::connection::{is_loopback_bind, ForwardKind, ForwardSpec, ResolvedProxy};
 use crate::forward::{ForwardMsg, RunningForward};
 use crate::shell::{run_shell, ShellHandle};
+use crate::tmux::TmuxStart;
+use crate::totp::{prompt_kind, PromptKind, TotpSecret};
 use crate::transfer_resume::{PartRecord, SourceStamp, TransferCheckpoint};
 
 /// Max directory listings in flight at once for [`SftpHandle::read_dir_batch`].
@@ -42,6 +45,8 @@ fn keepalive_interval() -> Option<Duration> {
     let secs = KEEPALIVE_SECS.load(std::sync::atomic::Ordering::Relaxed);
     (secs > 0).then(|| Duration::from_secs(secs))
 }
+
+const CHANNEL_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Limit on a `tcpip-forward` / `cancel-tcpip-forward` request. Both block the
 /// [`run_connection`] select loop, so a server that never answers must not hang it.
@@ -210,7 +215,7 @@ pub enum AuthCredential {
         pem: Zeroizing<String>,
         passphrase: Option<Zeroizing<String>>,
     },
-    /// Authenticate with whatever keys the system SSH agent holds
+    /// Authenticate with whatever keys the SSH agent holds: the chosen one, else the system's
     /// (OpenSSH agent service on Windows, `SSH_AUTH_SOCK` elsewhere).
     Agent,
 }
@@ -228,6 +233,8 @@ pub struct SshHop {
     pub username: String,
     pub credential: AuthCredential,
     pub expected_host_key: Option<String>,
+    /// Makes the code this machine asks for in its second step.
+    pub totp: Option<TotpSecret>,
     /// Only the target's counts: a bastion never gets the agent.
     pub forward_agent: bool,
 }
@@ -293,6 +300,11 @@ pub enum AuthError {
     Canceled,
     #[error("the server rejected the authentication answers")]
     KbdInteractiveRejected,
+    #[error(
+        "the server refused the sign-in with a one-time code. Check that the clock of this \
+         computer is right"
+    )]
+    CodeRefused,
     #[error("SSH agent unavailable: {0}")]
     AgentUnavailable(String),
     #[error("the SSH agent holds no keys")]
@@ -327,6 +339,13 @@ pub enum SshCmd {
         rows: u16,
         cols: u16,
         reply: tokio::sync::oneshot::Sender<Result<ShellHandle, SshError>>,
+    },
+    /// See [`SshConnection::open_tmux_shell`].
+    OpenTmuxShell {
+        rows: u16,
+        cols: u16,
+        session: String,
+        reply: tokio::sync::oneshot::Sender<Result<(ShellHandle, TmuxStart), SshError>>,
     },
     OpenExec {
         cmd: String,
@@ -379,6 +398,11 @@ pub enum SshConnectionEvent {
     /// A keyboard-interactive challenge that needs the user (2FA, PAM). Auth
     /// waits until `reply` is answered.
     AuthPrompt(AuthPrompt),
+    /// Auth waits for the next one-time code: the last one was used already or runs out.
+    WaitingForCode {
+        entry_id: String,
+        wait: Duration,
+    },
     /// A port forward went up, changed its connection count, or stopped. `id`
     /// is the vault row's uuid as a String.
     ForwardChanged {
@@ -811,6 +835,27 @@ impl SshConnection {
             .send(SshCmd::OpenShellChannel {
                 rows,
                 cols,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| SshError::ConnectionClosed)?;
+        reply_rx.await.map_err(|_| SshError::ConnectionClosed)?
+    }
+
+    /// Like `open_shell`, but in the tmux session with this name, made when it is not there.
+    /// A host without a working tmux gives its normal shell, with a line that says so.
+    pub async fn open_tmux_shell(
+        &self,
+        rows: u16,
+        cols: u16,
+        session: String,
+    ) -> Result<(ShellHandle, TmuxStart), SshError> {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        self.cmd_tx
+            .send(SshCmd::OpenTmuxShell {
+                rows,
+                cols,
+                session,
                 reply: reply_tx,
             })
             .await
@@ -1352,9 +1397,8 @@ async fn run_connection(
         disconnect_rx: disc_rx,
         jumps: _jumps,
     } = chain;
-    // Shared so a slow direct-tcpip open runs in its own task; only
-    // `tcpip_forward` needs the write lock.
-    let handle = std::rc::Rc::new(tokio::sync::RwLock::new(handle));
+    // Shared so a slow direct-tcpip open runs in its own task.
+    let handle = std::rc::Rc::new(handle);
     tracing::info!(host, username, "ssh session authenticated");
     let _ = event_tx.send(SshConnectionEvent::Connected).await;
 
@@ -1373,7 +1417,6 @@ async fn run_connection(
     });
 
     let mut forwards: HashMap<String, RunningForward> = HashMap::new();
-    let mut agent_channels = crate::agent_forward::AgentChannels::new();
 
     tokio::pin!(disc_rx);
     loop {
@@ -1387,20 +1430,28 @@ async fn run_connection(
                     SshCmd::OpenSftpChannel { reply } => {
                         let (handle, self_tx) = (handle.clone(), self_tx.clone());
                         tokio::task::spawn_local(async move {
-                            let _ = reply.send(open_sftp_channel(&*handle.read().await, self_tx).await);
+                            let _ = reply.send(open_sftp_channel(&handle, self_tx).await);
                         });
                     }
                     SshCmd::OpenShellChannel { rows, cols, reply } => {
                         let handle = handle.clone();
                         tokio::task::spawn_local(async move {
-                            let shell = open_shell_channel(&*handle.read().await, rows, cols, forward_agent).await;
+                            let shell = open_shell_channel(&handle, rows, cols, forward_agent).await;
+                            let _ = reply.send(shell);
+                        });
+                    }
+                    SshCmd::OpenTmuxShell { rows, cols, session, reply } => {
+                        let handle = handle.clone();
+                        tokio::task::spawn_local(async move {
+                            let shell =
+                                open_tmux_channel(&handle, rows, cols, forward_agent, &session).await;
                             let _ = reply.send(shell);
                         });
                     }
                     SshCmd::OpenExec { cmd, reply } => {
                         let handle = handle.clone();
                         tokio::task::spawn_local(async move {
-                            let _ = reply.send(open_exec_channel(&*handle.read().await, cmd).await);
+                            let _ = reply.send(open_exec_channel(&handle, cmd).await);
                         });
                     }
                     SshCmd::RunCommand(request) => {
@@ -1411,20 +1462,18 @@ async fn run_connection(
                     }
                     SshCmd::StartForward { spec } => {
                         start_forward(
-                            &mut *handle.write().await, spec, &mut forwards, &forward_tx,
+                            &handle, spec, &mut forwards, &forward_tx,
                             &forward_event_tx,
                         )
                         .await;
                     }
                     SshCmd::StopForward { id } => {
-                        stop_forward(&*handle.read().await, &id, &mut forwards, &forward_event_tx).await;
+                        stop_forward(&handle, &id, &mut forwards, &forward_event_tx).await;
                     }
                 }
             }
             msg = forward_rx.recv() => {
-                if let Ok(ForwardMsg::Agent(event)) = msg {
-                    crate::agent_forward::handle_event(&handle, event, &mut agent_channels);
-                } else if let Ok(msg) = msg {
+                if let Ok(msg) = msg {
                     handle_forward_msg(
                         &handle, msg, &mut forwards, &forward_tx, &forward_event_tx,
                     )
@@ -1462,7 +1511,7 @@ fn emit_forward(
 }
 
 async fn start_forward(
-    handle: &mut client::Handle<ClientHandler>,
+    handle: &client::Handle<ClientHandler>,
     spec: ForwardSpec,
     forwards: &mut HashMap<String, RunningForward>,
     forward_tx: &async_channel::Sender<ForwardMsg>,
@@ -1553,7 +1602,7 @@ async fn bind_local_listener(spec: &ForwardSpec) -> Result<(u16, tokio::net::Tcp
 
 /// Ask the server to listen on our behalf for a `-R` forward.
 async fn request_remote_forward(
-    handle: &mut client::Handle<ClientHandler>,
+    handle: &client::Handle<ClientHandler>,
     spec: &ForwardSpec,
 ) -> Result<u16, String> {
     let answered = tokio::time::timeout(
@@ -1616,7 +1665,7 @@ async fn stop_forward(
 
 /// Everything the forwarding tasks need the russh handle for.
 async fn handle_forward_msg(
-    handle: &std::rc::Rc<tokio::sync::RwLock<client::Handle<ClientHandler>>>,
+    handle: &std::rc::Rc<client::Handle<ClientHandler>>,
     msg: ForwardMsg,
     forwards: &mut HashMap<String, RunningForward>,
     forward_tx: &async_channel::Sender<ForwardMsg>,
@@ -1632,7 +1681,6 @@ async fn handle_forward_msg(
             // Off the loop: a filtered target must not freeze the whole connection.
             let handle = handle.clone();
             tokio::task::spawn_local(async move {
-                let handle = handle.read().await;
                 let opened = tokio::time::timeout(
                     FORWARD_OPEN_TIMEOUT,
                     handle.channel_open_direct_tcpip(
@@ -1649,6 +1697,7 @@ async fn handle_forward_msg(
         }
         ForwardMsg::Inbound {
             channel,
+            reply,
             connected_address,
             connected_port,
         } => {
@@ -1658,13 +1707,12 @@ async fn handle_forward_msg(
                     connected_port,
                     "the server opened a forwarded channel for no forward of ours",
                 );
-                // `close()` may wait on a session queue that this loop feeds, so
-                // it must not run here.
-                tokio::task::spawn_local(async move {
-                    let _ = channel.close().await;
-                });
+                reply
+                    .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
                 return;
             };
+            reply.accept().await;
             tokio::task::spawn_local(crate::forward::pump_inbound(
                 running.spec.clone(),
                 channel,
@@ -1686,8 +1734,9 @@ async fn handle_forward_msg(
                 },
             );
         }
-        // run_connection takes these before they get here.
-        ForwardMsg::Agent(_) => {}
+        ForwardMsg::Agent { channel, reply } => {
+            tokio::task::spawn_local(crate::agent_forward::join_to_agent(channel, reply));
+        }
         ForwardMsg::ListenerFailed { forward_id, reason } => {
             if forwards.remove(&forward_id).is_some() {
                 emit_forward(
@@ -1775,17 +1824,62 @@ pub(crate) fn serve_sftp(
     )
 }
 
-/// russh's own list with AES-256-GCM first. OpenSSH renews ChaCha20's key after
-/// 1 GB, and russh 0.45 takes that for an attack and drops the connection.
-/// shortcut: a host with a low `RekeyLimit` still cuts long downloads, until
-/// russh is updated.
-const CIPHERS: &[russh::cipher::Name] = &[
-    russh::cipher::AES_256_GCM,
-    russh::cipher::CHACHA20_POLY1305,
-    russh::cipher::AES_256_CTR,
-    russh::cipher::AES_192_CTR,
-    russh::cipher::AES_128_CTR,
+/// Everything russh 0.45 offered stays, in its order: a host with several keys must go on
+/// showing the one that was saved. New kinds go behind, the post-quantum exchange in front.
+/// Group exchange is last, since some old devices answer it with a group russh refuses.
+const KEY_EXCHANGES: &[russh::kex::Name] = &[
+    russh::kex::MLKEM768X25519_SHA256,
+    russh::kex::CURVE25519,
+    russh::kex::CURVE25519_PRE_RFC_8731,
+    russh::kex::DH_G16_SHA512,
+    russh::kex::DH_G14_SHA256,
+    russh::kex::DH_GEX_SHA256,
+    russh::kex::EXTENSION_SUPPORT_AS_CLIENT,
+    russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
 ];
+const HOST_KEYS: &[keys::Algorithm] = &[
+    keys::Algorithm::Ed25519,
+    keys::Algorithm::Ecdsa {
+        curve: keys::EcdsaCurve::NistP256,
+    },
+    keys::Algorithm::Ecdsa {
+        curve: keys::EcdsaCurve::NistP521,
+    },
+    keys::Algorithm::Rsa {
+        hash: Some(HashAlg::Sha256),
+    },
+    keys::Algorithm::Rsa {
+        hash: Some(HashAlg::Sha512),
+    },
+    keys::Algorithm::Ecdsa {
+        curve: keys::EcdsaCurve::NistP384,
+    },
+    keys::Algorithm::Rsa { hash: None },
+];
+/// russh leaves SHA-1 out by default.
+const MACS: &[russh::mac::Name] = &[
+    russh::mac::HMAC_SHA512_ETM,
+    russh::mac::HMAC_SHA256_ETM,
+    russh::mac::HMAC_SHA512,
+    russh::mac::HMAC_SHA256,
+    russh::mac::HMAC_SHA1_ETM,
+    russh::mac::HMAC_SHA1,
+];
+
+fn client_config() -> client::Config {
+    let mut config = client::Config::default();
+    // Keepalive finds a dead link in under 3 min, so a short stall does not kill
+    // the session. No inactivity timeout: it would close healthy idle sessions.
+    config.keepalive_interval = keepalive_interval();
+    config.keepalive_max = 7;
+    config.inactivity_timeout = None;
+    config.preferred.kex = KEY_EXCHANGES.into();
+    config.preferred.key = HOST_KEYS.into();
+    config.preferred.mac = MACS.into();
+    // russh asks for 3072 bits, which CentOS 7 and old routers do not have.
+    config.gex = client::GexParams::new(2048, 3072, 8192).expect("sizes in order");
+    config
+}
 
 /// As OpenSSH sends them. Without IUTF8 the server's line editor (`cat`, `read`, a sudo prompt)
 /// deletes one byte of a Cyrillic letter. A server that does not know a mode skips it.
@@ -1797,6 +1891,53 @@ async fn open_shell_channel(
     cols: u16,
     forward_agent: bool,
 ) -> Result<ShellHandle, SshError> {
+    let channel = open_pty_channel(handle, rows, cols, forward_agent).await?;
+    channel
+        .request_shell(true)
+        .await
+        .map_err(|e| SshError::ShellOpen(e.to_string()))?;
+    tracing::info!(rows, cols, "shell channel opened");
+    Ok(start_shell_worker(channel, rows, cols, Vec::new()))
+}
+
+/// A shell in a tmux session, or a normal one when the host does not start tmux.
+async fn open_tmux_channel(
+    handle: &client::Handle<ClientHandler>,
+    rows: u16,
+    cols: u16,
+    forward_agent: bool,
+    session: &str,
+) -> Result<(ShellHandle, TmuxStart), SshError> {
+    let mut channel = open_pty_channel(handle, rows, cols, forward_agent).await?;
+    let reason = match crate::tmux::start(&mut channel, session).await {
+        Ok((start, output)) => {
+            tracing::info!(rows, cols, session, ?start, "shell opened in tmux");
+            return Ok((start_shell_worker(channel, rows, cols, output), start));
+        }
+        Err(reason) => reason,
+    };
+    tracing::warn!(session, reason, "no tmux session");
+    // Gone before the next one opens: a host may allow one session at a time.
+    let _ = channel.close().await;
+    let closing = async { while channel.wait().await.is_some() {} };
+    let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, closing).await;
+
+    let channel = open_pty_channel(handle, rows, cols, forward_agent).await?;
+    channel
+        .request_shell(true)
+        .await
+        .map_err(|e| SshError::ShellOpen(e.to_string()))?;
+    let note = format!("\x1b[2m{reason}\x1b[0m\r\n").into_bytes();
+    let shell = start_shell_worker(channel, rows, cols, note);
+    Ok((shell, TmuxStart::PlainShell))
+}
+
+async fn open_pty_channel(
+    handle: &client::Handle<ClientHandler>,
+    rows: u16,
+    cols: u16,
+    forward_agent: bool,
+) -> Result<Channel<client::Msg>, SshError> {
     let channel = handle
         .channel_open_session()
         .await
@@ -1823,13 +1964,16 @@ async fn open_shell_channel(
         .await
         .map_err(|e| SshError::ShellOpen(e.to_string()))?;
 
-    channel
-        .request_shell(true)
-        .await
-        .map_err(|e| SshError::ShellOpen(e.to_string()))?;
+    Ok(channel)
+}
 
-    tracing::info!(rows, cols, "shell channel opened");
-
+/// `output` came before the worker and is shown first.
+fn start_shell_worker(
+    channel: Channel<client::Msg>,
+    rows: u16,
+    cols: u16,
+    output: Vec<u8>,
+) -> ShellHandle {
     let (cmd_tx, cmd_rx) = async_channel::bounded(64);
     let (event_tx, event_rx) = async_channel::bounded(64);
     let (visible_tx, visible_rx) = tokio::sync::watch::channel(true);
@@ -1843,9 +1987,10 @@ async fn open_shell_channel(
         event_tx,
         visible_rx,
         signals.clone(),
+        output,
     ));
 
-    Ok(ShellHandle::new(cmd_tx, event_rx, visible_tx, signals))
+    ShellHandle::new(cmd_tx, event_rx, visible_tx, signals)
 }
 
 async fn open_exec_channel(
@@ -2798,19 +2943,6 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let (disconnect_tx, disconnect_rx) = tokio::sync::oneshot::channel();
-    // Keepalive finds a dead link in about 2 min, so a short stall does not kill
-    // the session. No inactivity timeout: it would close healthy idle sessions.
-    let config = Arc::new(client::Config {
-        keepalive_interval: keepalive_interval(),
-        keepalive_max: 6,
-        inactivity_timeout: None,
-        preferred: russh::Preferred {
-            cipher: CIPHERS.into(),
-            ..Default::default()
-        },
-        ..Default::default()
-    });
-
     let prompt_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let handler = ClientHandler {
         disconnect_tx: Some(disconnect_tx),
@@ -2820,14 +2952,13 @@ where
         port: hop.port,
         event_tx: event_tx.clone(),
         is_agent_forwarded: hop.forward_agent && forward_tx.is_some(),
-        agent_channels: std::collections::HashSet::new(),
         forward_tx,
         prompt_pending: prompt_pending.clone(),
     };
 
     // check_server_key may wait on a user prompt; this timeout pauses for it.
     let connect_result = with_handshake_timeout(
-        client::connect_stream(config, stream, handler),
+        client::connect_stream(Arc::new(client_config()), stream, handler),
         &prompt_pending,
     )
     .await
@@ -2843,6 +2974,10 @@ where
         // the user rejected the host key, which must not be retried.
         match e.downcast_ref::<russh::Error>() {
             Some(russh::Error::UnknownKey) => AuthError::HostKeyRejected,
+            Some(russh::Error::NoCommonAlgo { kind, ours, theirs }) => {
+                tracing::warn!(?kind, ?ours, ?theirs, "nothing in common with the server");
+                AuthError::ConnectionFailed(nothing_in_common(kind).to_string())
+            }
             _ => AuthError::ConnectionFailed(e.to_string()),
         }
     })?;
@@ -3005,6 +3140,41 @@ fn connect_authority(host: &str, port: u16) -> String {
     format!("{host}:{port}")
 }
 
+/// The first method alone did not sign in.
+struct Refusal {
+    error: AuthError,
+    /// The key was accepted, and the server wants a password as well.
+    needs_password: bool,
+}
+
+impl Refusal {
+    fn new(error: AuthError, answer: &AuthResult) -> Self {
+        let needs_password = match answer {
+            AuthResult::Failure {
+                remaining_methods,
+                partial_success: true,
+            } => {
+                remaining_methods.contains(&MethodKind::Password)
+                    && !remaining_methods.contains(&MethodKind::KeyboardInteractive)
+            }
+            _ => false,
+        };
+        Self {
+            error,
+            needs_password,
+        }
+    }
+}
+
+impl From<AuthError> for Refusal {
+    fn from(error: AuthError) -> Self {
+        Self {
+            error,
+            needs_password: false,
+        }
+    }
+}
+
 /// Falls back to keyboard-interactive when the primary method is refused.
 /// PAM-only servers and 2FA (`publickey,keyboard-interactive`) need this.
 async fn authenticate(
@@ -3014,16 +3184,16 @@ async fn authenticate(
     prompt_pending: &std::sync::atomic::AtomicBool,
 ) -> Result<(), AuthError> {
     let username = hop.username.as_str();
-    let primary_err = match &hop.credential {
+    let refusal = match &hop.credential {
         AuthCredential::Password(password) => {
-            let ok = session
+            let answer = session
                 .authenticate_password(username, password.as_str())
                 .await
                 .map_err(|e| AuthError::SshProtocol(e.to_string()))?;
-            if ok {
+            if answer.success() {
                 return Ok(());
             }
-            AuthError::WrongPassword
+            Refusal::new(AuthError::WrongPassword, &answer)
         }
         AuthCredential::PrivateKey { pem, passphrase } => {
             let had_passphrase = passphrase.as_ref().map(|p| !p.is_empty()).unwrap_or(false);
@@ -3032,91 +3202,219 @@ async fn authenticate(
                 .filter(|p| !p.is_empty())
                 .map(|p| p.as_str());
 
-            let key_pair = keys::decode_secret_key(pem.as_str(), pass_str)
+            let key = keys::decode_secret_key(pem.as_str(), pass_str)
                 .map_err(|e| classify_key_error(e, had_passphrase))?;
 
-            let ok = session
-                .authenticate_publickey(username, Arc::new(key_pair))
+            let answer = key_auth(session, username, Arc::new(key))
                 .await
                 .map_err(|e| AuthError::SshProtocol(e.to_string()))?;
-            if ok {
+            if answer.success() {
                 return Ok(());
             }
-            AuthError::KeyRejected(username.to_string())
+            Refusal::new(AuthError::KeyRejected(username.to_string()), &answer)
         }
         AuthCredential::Agent => match agent_auth(session, username).await {
             Ok(()) => return Ok(()),
             // Go on to keyboard-interactive like `ssh`: an imported host uses
             // the agent by default but may be password-only.
-            Err(e) => {
-                tracing::debug!(error = %e, "agent auth failed, trying keyboard-interactive");
-                e
+            Err(refusal) => {
+                tracing::debug!(error = %refusal.error, "agent auth did not sign in");
+                refusal
             }
         },
     };
-    keyboard_interactive(session, hop, event_tx, prompt_pending, primary_err).await
+    if refusal.needs_password {
+        return second_password(session, hop, event_tx, prompt_pending).await;
+    }
+    keyboard_interactive(session, hop, event_tx, prompt_pending, refusal.error).await
 }
 
-/// Offer every identity the system SSH agent holds, first accepted wins.
+/// The signatures to try with an RSA key, best first. A server too old to say what it takes
+/// may know only SHA-1.
+async fn rsa_hashes(
+    session: &client::Handle<ClientHandler>,
+) -> Result<Vec<Option<HashAlg>>, russh::Error> {
+    Ok(match session.best_supported_rsa_hash().await? {
+        Some(best) => vec![best],
+        None => vec![Some(HashAlg::Sha512), Some(HashAlg::Sha256), None],
+    })
+}
+
+/// Whether another key, or the same key with another signature, is worth a try. A server
+/// that hung up offers no methods at all.
+fn takes_more_keys(answer: &AuthResult) -> bool {
+    matches!(answer, AuthResult::Failure { remaining_methods, .. }
+        if remaining_methods.contains(&MethodKind::PublicKey))
+}
+
+async fn key_auth(
+    session: &mut client::Handle<ClientHandler>,
+    username: &str,
+    key: Arc<keys::PrivateKey>,
+) -> Result<AuthResult, russh::Error> {
+    let mut hashes = match key.algorithm() {
+        keys::Algorithm::Rsa { .. } => rsa_hashes(session).await?,
+        _ => vec![None],
+    }
+    .into_iter();
+    let mut hash = hashes.next().flatten();
+    loop {
+        let signer = keys::PrivateKeyWithHashAlg::new(key.clone(), hash);
+        let answer = session.authenticate_publickey(username, signer).await?;
+        // Half of the sign-in done: this key was right, whatever comes next.
+        let is_refused = matches!(
+            answer,
+            AuthResult::Failure {
+                partial_success: false,
+                ..
+            }
+        );
+        match hashes.next() {
+            Some(next) if is_refused && takes_more_keys(&answer) => hash = next,
+            _ => return Ok(answer),
+        }
+    }
+}
+
+/// Offer every identity the SSH agent holds, first accepted wins.
 /// Signing happens inside the agent; no key material enters this process.
 async fn agent_auth(
     session: &mut client::Handle<ClientHandler>,
     username: &str,
-) -> Result<(), AuthError> {
-    let mut agent = connect_agent().await?;
-    let identities = agent
-        .request_identities()
+) -> Result<(), Refusal> {
+    let mut stream = crate::ssh_agent::connect()
+        .await
+        .map_err(AuthError::AgentUnavailable)?;
+    let identities = crate::ssh_agent::identities(&mut stream)
         .await
         .map_err(|e| AuthError::AgentUnavailable(format!("agent did not respond: {e}")))?;
     if identities.is_empty() {
-        return Err(AuthError::AgentNoKeys);
+        return Err(AuthError::AgentNoKeys.into());
     }
+    let mut agent = keys::agent::client::AgentClient::connect(stream);
 
-    let total = identities.len();
-    for key in identities {
-        let fingerprint = format!("SHA256:{}", key.fingerprint());
-        let (returned_agent, result) = session.authenticate_future(username, key, agent).await;
-        agent = returned_agent;
-        match result {
-            Ok(true) => {
+    let is_rsa =
+        |identity: &&AgentIdentity| identity.public_key().algorithm().as_str() == "ssh-rsa";
+    let hashes = if identities.iter().any(|identity| is_rsa(&identity)) {
+        rsa_hashes(session)
+            .await
+            .map_err(|e| AuthError::SshProtocol(e.to_string()))?
+    } else {
+        vec![None]
+    };
+    // Every key once with the best signature, then the weaker ones for RSA: servers count
+    // the tries, so a second try of one key must not cost another key its first.
+    let first = identities.iter().map(|identity| (identity, hashes[0]));
+    let weaker = hashes[1..].iter().flat_map(|hash| {
+        let rsa_keys = identities.iter().filter(is_rsa);
+        rsa_keys.map(move |identity| (identity, *hash))
+    });
+
+    let rejected = AuthError::AgentKeysRejected(identities.len());
+    for (identity, hash) in first.chain(weaker) {
+        let fingerprint = fingerprint_text(&identity.public_key());
+        let answer = match identity {
+            AgentIdentity::PublicKey { key, .. } => {
+                let key = key.clone();
+                session
+                    .authenticate_publickey_with(username, key, hash, &mut agent)
+                    .await
+            }
+            AgentIdentity::Certificate { certificate, .. } => {
+                let certificate = certificate.clone();
+                session
+                    .authenticate_certificate_with(username, certificate, hash, &mut agent)
+                    .await
+            }
+        };
+        match answer {
+            Ok(AuthResult::Success) => {
                 tracing::info!(fingerprint, "agent key accepted");
                 return Ok(());
             }
-            Ok(false) => tracing::debug!(fingerprint, "agent key rejected by server"),
+            Ok(answer) if takes_more_keys(&answer) => {
+                tracing::debug!(fingerprint, "agent key did not sign in")
+            }
+            Ok(answer) => return Err(Refusal::new(rejected, &answer)),
             // Signing failed (key removed, prompt declined): try the next one.
             Err(e) => tracing::warn!(fingerprint, %e, "agent signing failed"),
         }
     }
-    Err(AuthError::AgentKeysRejected(total))
+    Err(rejected.into())
 }
 
-#[cfg(windows)]
-async fn connect_agent() -> Result<
-    keys::agent::client::AgentClient<tokio::net::windows::named_pipe::NamedPipeClient>,
-    AuthError,
-> {
-    use tokio::net::windows::named_pipe::ClientOptions;
-    // The pipe the Win32-OpenSSH "OpenSSH Authentication Agent" service
-    // listens on. Modern Pageant (PuTTY 0.78 and later) can expose it too.
-    const OPENSSH_AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
-    let pipe = ClientOptions::new().open(OPENSSH_AGENT_PIPE).map_err(|e| {
-        AuthError::AgentUnavailable(format!(
-            "{e} (is the 'OpenSSH Authentication Agent' service running?)"
-        ))
-    })?;
-    Ok(keys::agent::client::AgentClient::connect(pipe))
+/// `None` when the user canceled or the UI is gone. The answers are one per field.
+async fn ask_user(
+    hop: &SshHop,
+    event_tx: &async_channel::Sender<SshConnectionEvent>,
+    prompt_pending: &std::sync::atomic::AtomicBool,
+    name: String,
+    instructions: String,
+    fields: Vec<AuthPromptField>,
+) -> Option<Vec<Zeroizing<String>>> {
+    use std::sync::atomic::Ordering;
+
+    let count = fields.len();
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    prompt_pending.store(true, Ordering::Relaxed);
+    let sent = event_tx
+        .send(SshConnectionEvent::AuthPrompt(AuthPrompt {
+            entry_id: hop.entry_id.clone(),
+            name,
+            instructions,
+            fields,
+            reply: reply_tx,
+        }))
+        .await;
+    let answer = if sent.is_ok() {
+        reply_rx.await.ok().flatten()
+    } else {
+        None
+    };
+    prompt_pending.store(false, Ordering::Relaxed);
+
+    let mut answers = answer?;
+    // The protocol requires exactly one answer per prompt.
+    answers.resize(count, Zeroizing::new(String::new()));
+    Some(answers)
 }
 
-#[cfg(unix)]
-async fn connect_agent(
-) -> Result<keys::agent::client::AgentClient<tokio::net::UnixStream>, AuthError> {
-    keys::agent::client::AgentClient::connect_env()
+/// For `AuthenticationMethods publickey,password`: the key was right, the password is asked.
+async fn second_password(
+    session: &mut client::Handle<ClientHandler>,
+    hop: &SshHop,
+    event_tx: &async_channel::Sender<SshConnectionEvent>,
+    prompt_pending: &std::sync::atomic::AtomicBool,
+) -> Result<(), AuthError> {
+    let field = AuthPromptField {
+        text: "Password: ".to_string(),
+        echo: false,
+    };
+    let (name, instructions) = (String::new(), String::new());
+    let answers = ask_user(
+        hop,
+        event_tx,
+        prompt_pending,
+        name,
+        instructions,
+        vec![field],
+    )
+    .await;
+    let password = answers
+        .and_then(|answers| answers.into_iter().next())
+        .ok_or(AuthError::Canceled)?;
+    let answer = session
+        .authenticate_password(hop.username.as_str(), password.as_str())
         .await
-        .map_err(|e| AuthError::AgentUnavailable(format!("{e} (is SSH_AUTH_SOCK set?)")))
+        .map_err(|e| AuthError::SshProtocol(e.to_string()))?;
+    match answer {
+        AuthResult::Success => Ok(()),
+        AuthResult::Failure { .. } => Err(AuthError::KbdInteractiveRejected),
+    }
 }
 
-/// A lone hidden "Password:" prompt gets the stored password, once only, so a
-/// wrong one fails instead of looping. Other prompts go to the user.
+/// Answers what flint knows, each of it once only, so a wrong one fails instead of looping:
+/// the stored password and a one-time code. The rest goes to the user.
 async fn keyboard_interactive(
     session: &mut client::Handle<ClientHandler>,
     hop: &SshHop,
@@ -3125,7 +3423,6 @@ async fn keyboard_interactive(
     primary_err: AuthError,
 ) -> Result<(), AuthError> {
     use client::KeyboardInteractiveAuthResponse as Kbd;
-    use std::sync::atomic::Ordering;
 
     let mut response = match session
         .authenticate_keyboard_interactive_start(hop.username.as_str(), None)
@@ -3141,17 +3438,38 @@ async fn keyboard_interactive(
         AuthCredential::Password(p) => Some(p.clone()),
         AuthCredential::PrivateKey { .. } | AuthCredential::Agent => None,
     };
+    let mut totp = hop.totp.as_ref();
+    let mut is_code_sent = false;
     let mut user_was_prompted = false;
+    let mut code_note = None;
 
     loop {
         let (name, instructions, prompts) = match response {
             Kbd::Success => return Ok(()),
-            Kbd::Failure => {
-                return Err(if user_was_prompted {
-                    AuthError::KbdInteractiveRejected
-                } else {
-                    primary_err
-                });
+            Kbd::Failure {
+                remaining_methods,
+                partial_success,
+            } => {
+                if !is_code_sent || partial_success {
+                    return Err(if user_was_prompted {
+                        AuthError::KbdInteractiveRejected
+                    } else {
+                        primary_err
+                    });
+                }
+                if !remaining_methods.contains(&MethodKind::KeyboardInteractive) {
+                    return Err(AuthError::CodeRefused);
+                }
+                // Once more with nothing filled in, so the user can type another code.
+                tracing::warn!(host = %hop.host, "refused with a one-time code, asking the user");
+                code_note = Some(CODE_REFUSED_NOTE);
+                (stored_password, totp) = (None, None);
+                (is_code_sent, user_was_prompted) = (false, false);
+                response = session
+                    .authenticate_keyboard_interactive_start(hop.username.as_str(), None)
+                    .await
+                    .map_err(|_| AuthError::CodeRefused)?;
+                continue;
             }
             Kbd::InfoRequest {
                 name,
@@ -3160,76 +3478,118 @@ async fn keyboard_interactive(
             } => (name, instructions, prompts),
         };
 
-        let answers: Vec<Zeroizing<String>> = if prompts.is_empty() {
-            // Servers may send empty info requests; acknowledge and move on.
-            Vec::new()
-        } else if prompts.len() == 1
-            && !prompts[0].echo
-            && asks_for_stored_password(&prompts[0].prompt)
-            && stored_password.is_some()
-        {
-            vec![stored_password.take().expect("guarded by is_some above")]
-        } else {
+        let known = known_prompts(&prompts);
+        let mut answers: Vec<Option<Zeroizing<String>>> = vec![None; prompts.len()];
+        if let Some(index) = known.password {
+            answers[index] = stored_password.take();
+        }
+        // The code comes last: the user may take longer than it is valid.
+        let code = known.code.and_then(|index| Some((index, totp.take()?)));
+        let is_open = |index: usize| code.is_none_or(|(at, _)| at != index);
+        let open: Vec<usize> = (0..prompts.len())
+            .filter(|index| answers[*index].is_none() && is_open(*index))
+            .collect();
+
+        if !open.is_empty() {
             user_was_prompted = true;
-            let n = prompts.len();
-            let fields = prompts
-                .into_iter()
-                .map(|p| AuthPromptField {
-                    text: p.prompt,
-                    echo: p.echo,
+            let fields = open
+                .iter()
+                .map(|index| AuthPromptField {
+                    text: prompts[*index].prompt.clone(),
+                    echo: prompts[*index].echo,
                 })
                 .collect();
-            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-
-            prompt_pending.store(true, Ordering::Relaxed);
-            let sent = event_tx
-                .send(SshConnectionEvent::AuthPrompt(AuthPrompt {
-                    entry_id: hop.entry_id.clone(),
-                    name,
-                    instructions,
-                    fields,
-                    reply: reply_tx,
-                }))
-                .await;
-            let answer = if sent.is_ok() {
-                reply_rx.await.ok().flatten()
-            } else {
-                None
+            let instructions = match code_note {
+                Some(note) => format!("{note}\n{instructions}").trim_end().to_string(),
+                None => instructions,
             };
-            prompt_pending.store(false, Ordering::Relaxed);
-
-            match answer {
-                Some(mut a) => {
-                    // The protocol requires exactly one answer per prompt.
-                    a.resize(n, Zeroizing::new(String::new()));
-                    a
-                }
-                None => {
-                    // The russh session task is parked waiting for a response:
-                    // unblock it with empty answers before bailing out.
-                    let _ = session
-                        .authenticate_keyboard_interactive_respond(vec![String::new(); n])
-                        .await;
-                    return Err(AuthError::Canceled);
-                }
+            let asked = ask_user(hop, event_tx, prompt_pending, name, instructions, fields);
+            let Some(typed) = asked.await else {
+                // The russh session task is parked waiting for a response:
+                // unblock it with empty answers before bailing out.
+                let _ = session
+                    .authenticate_keyboard_interactive_respond(vec![String::new(); prompts.len()])
+                    .await;
+                return Err(AuthError::Canceled);
+            };
+            for (index, answer) in open.into_iter().zip(typed) {
+                answers[index] = Some(answer);
             }
-        };
+        }
+        if let Some((index, secret)) = code {
+            let code = next_code(secret, hop, event_tx, prompt_pending).await;
+            answers[index] = Some(code.ok_or(AuthError::Canceled)?);
+            is_code_sent = true;
+        }
 
         response = session
             // russh takes plain strings, so this last copy is not wiped.
             .authenticate_keyboard_interactive_respond(
-                answers.iter().map(|answer| answer.to_string()).collect(),
+                answers
+                    .iter()
+                    .map(|answer| answer.as_ref().map(|a| a.to_string()).unwrap_or_default())
+                    .collect(),
             )
             .await
             .map_err(|e| AuthError::SshProtocol(e.to_string()))?;
     }
 }
 
-/// Skips "New password:" (an expired password): answering it would set the
-/// password instead of sending it.
-fn asks_for_stored_password(prompt: &str) -> bool {
-    let prompt = prompt.to_ascii_lowercase();
-    prompt.contains("password") && !prompt.contains("new")
+const CODE_REFUSED_NOTE: &str = "The server refused the sign-in. If it was the one-time code \
+    that flint filled in, check that the clock of this computer is right.";
+
+/// The prompts of one request that flint may answer.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct KnownPrompts {
+    password: Option<usize>,
+    code: Option<usize>,
+}
+
+fn known_prompts(prompts: &[client::Prompt]) -> KnownPrompts {
+    let kinds: Vec<PromptKind> = prompts.iter().map(|p| prompt_kind(&p.prompt)).collect();
+    let only = |kind: PromptKind| {
+        let mut places = (0..kinds.len()).filter(|index| kinds[*index] == kind);
+        places.next().filter(|_| places.next().is_none())
+    };
+    // Next to anything but a code it may be a password change.
+    let is_sign_in = !kinds.contains(&PromptKind::Other);
+    KnownPrompts {
+        password: only(PromptKind::Password).filter(|index| is_sign_in && !prompts[*index].echo),
+        code: only(PromptKind::Code),
+    }
+}
+
+/// Waits for a code that was not used yet. `None` when the connection is closed meanwhile.
+async fn next_code(
+    secret: &TotpSecret,
+    hop: &SshHop,
+    event_tx: &async_channel::Sender<SshConnectionEvent>,
+    prompt_pending: &std::sync::atomic::AtomicBool,
+) -> Option<Zeroizing<String>> {
+    use std::sync::atomic::Ordering;
+
+    loop {
+        let wait = match secret.claim_code(std::time::SystemTime::now()) {
+            Ok(code) => return Some(code),
+            Err(wait) => wait,
+        };
+        tracing::info!(host = %hop.host, seconds = wait.as_secs(), "waiting for the next one-time code");
+        prompt_pending.store(true, Ordering::Relaxed);
+        let waiting = async {
+            let entry_id = hop.entry_id.clone();
+            let event = SshConnectionEvent::WaitingForCode { entry_id, wait };
+            let _ = event_tx.send(event).await;
+            tokio::time::sleep(wait).await;
+        };
+        let is_closed = tokio::select! {
+            () = event_tx.closed() => true,
+            () = waiting => false,
+        };
+        prompt_pending.store(false, Ordering::Relaxed);
+        if is_closed {
+            return None;
+        }
+    }
 }
 
 /// Either case means the UI should ask for a passphrase before connecting.
@@ -3269,6 +3629,17 @@ pub fn check_key_passphrase(pem: &str, passphrase: Option<&str>) -> Option<KeyIs
         Err(keys::Error::KeyIsEncrypted) => Some(KeyIssue::MissingPassphrase),
         Err(_) if pass.is_some() => Some(KeyIssue::WrongPassphrase),
         Err(_) => None,
+    }
+}
+
+/// russh prints both lists in full, which is for the log and not for a dialog.
+fn nothing_in_common(kind: &russh::AlgorithmKind) -> &'static str {
+    match kind {
+        russh::AlgorithmKind::Kex => "No common key exchange algorithm",
+        russh::AlgorithmKind::Key => "No common key algorithm",
+        russh::AlgorithmKind::Cipher => "No common key cipher",
+        russh::AlgorithmKind::Compression => "No common compression algorithm",
+        russh::AlgorithmKind::Mac => "No common MAC algorithm",
     }
 }
 
@@ -5144,8 +5515,6 @@ struct ClientHandler {
     forward_tx: Option<async_channel::Sender<ForwardMsg>>,
     /// The user turned agent forwarding on for this host, and this is the target.
     is_agent_forwarded: bool,
-    /// russh reports the data of every channel to the handler; only these are the agent's.
-    agent_channels: std::collections::HashSet<ChannelId>,
     /// Set while a prompt waits on the user; pauses [`with_handshake_timeout`].
     prompt_pending: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -5159,19 +5528,28 @@ enum KnownHosts {
     Unknown,
 }
 
+/// "SHA256:...", the text saved with every trusted host: it must never change.
+pub(crate) fn fingerprint_text(key: &PublicKey) -> String {
+    key.fingerprint(HashAlg::Sha256).to_string()
+}
+
 /// A match on any line wins, as in OpenSSH, for hosts that rotate keys. russh's
 /// own `check_known_hosts` reports a changed key in that case.
 fn known_hosts_verdict(recorded: &[PublicKey], presented: &PublicKey) -> KnownHosts {
-    if recorded.contains(presented) {
+    // The key data only: a line in the file has a comment, a presented key has none.
+    if recorded
+        .iter()
+        .any(|key| key.key_data() == presented.key_data())
+    {
         return KnownHosts::Trusted;
     }
     // A key of another type counts too, or a MITM could swap ed25519 for RSA.
     let recorded_key = recorded
         .iter()
-        .find(|key| key.name() == presented.name())
+        .find(|key| key.algorithm() == presented.algorithm())
         .or(recorded.first());
     match recorded_key {
-        Some(key) => KnownHosts::Changed(format!("SHA256:{}", key.fingerprint())),
+        Some(key) => KnownHosts::Changed(fingerprint_text(key)),
         None => KnownHosts::Unknown,
     }
 }
@@ -5204,33 +5582,37 @@ fn host_key_decision(
 
 impl ClientHandler {
     fn check_known_hosts(&self, presented: &PublicKey) -> KnownHosts {
-        let recorded: Vec<PublicKey> = match keys::known_host_keys(&self.host, self.port) {
-            Ok(lines) => lines.into_iter().map(|(_, key)| key).collect(),
-            // russh stops at the first line for this host it cannot parse (ssh-dss, a cut line),
-            // and a missing file is no error. So a key may be recorded: never call it new.
-            Err(e) => {
-                tracing::warn!(host = %self.host, %e, "could not read ~/.ssh/known_hosts");
-                return KnownHosts::Changed("a key in known_hosts flint cannot read".into());
-            }
-        };
+        let recorded: Vec<PublicKey> =
+            match keys::known_hosts::known_host_keys(&self.host, self.port) {
+                Ok(lines) => lines.into_iter().map(|(_, key)| key).collect(),
+                // russh stops at the first line for this host it cannot parse (ssh-dss, a cut line),
+                // and a missing file is no error. So a key may be recorded: never call it new.
+                Err(e) => {
+                    tracing::warn!(host = %self.host, %e, "could not read ~/.ssh/known_hosts");
+                    return KnownHosts::Changed("a key in known_hosts flint cannot read".into());
+                }
+            };
         known_hosts_verdict(&recorded, presented)
     }
 }
 
-#[async_trait::async_trait]
 impl client::Handler for ClientHandler {
     type Error = anyhow::Error;
 
     /// TOFU: only a vault or known_hosts match is accepted silently; anything
-    /// else asks the user. `Ok(false)` makes russh abort with `UnknownKey`.
+    /// else asks the user. `Ok(false)` makes russh abort with `UnknownKey`. Key renewals
+    /// do not come here: russh itself refuses a key that is not the one accepted here.
     async fn check_server_key(
         &mut self,
-        server_public_key: &PublicKey,
+        server_key: &keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         use std::sync::atomic::Ordering;
 
-        let fingerprint = format!("SHA256:{}", server_public_key.fingerprint());
-        let key_type = server_public_key.name().to_string();
+        // Never a certificate: we do not offer those.
+        let server_public_key = &server_key.public_key();
+
+        let fingerprint = fingerprint_text(server_public_key);
+        let key_type = server_public_key.algorithm().to_string();
 
         let expected = self.expected_host_key.clone();
         let decision = host_key_decision(expected.as_deref(), &fingerprint, || {
@@ -5296,6 +5678,7 @@ impl client::Handler for ClientHandler {
         connected_port: u32,
         originator_address: &str,
         originator_port: u32,
+        reply: client::ChannelOpenHandle,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         tracing::debug!(
@@ -5305,8 +5688,7 @@ impl client::Handler for ClientHandler {
             originator_port,
             "inbound forwarded connection",
         );
-        // Dropping the channel is the refusal. `close()` would wait on a queue
-        // that this very task drains, which could wedge the hop.
+        // Dropping `reply` is the refusal.
         let Some(forward_tx) = &self.forward_tx else {
             tracing::warn!(
                 host = %self.host, connected_port,
@@ -5316,6 +5698,7 @@ impl client::Handler for ClientHandler {
         };
         let handed_over = forward_tx.try_send(ForwardMsg::Inbound {
             channel,
+            reply,
             connected_address: connected_address.to_string(),
             connected_port: connected_port as u16,
         });
@@ -5326,51 +5709,20 @@ impl client::Handler for ClientHandler {
         Ok(())
     }
 
-    /// A server can open an agent channel without being asked; then it is closed.
+    /// A server can open an agent channel without being asked; then it is refused.
     async fn server_channel_open_agent_forward(
         &mut self,
-        channel: ChannelId,
-        session: &mut client::Session,
-    ) -> Result<(), Self::Error> {
-        let forward_tx = self.forward_tx.as_ref().filter(|_| self.is_agent_forwarded);
-        let handed_over = forward_tx.is_some_and(|tx| {
-            tx.try_send(ForwardMsg::Agent(AgentEvent::Opened(channel)))
-                .is_ok()
-        });
-        if handed_over {
-            self.agent_channels.insert(channel);
-        } else {
-            tracing::warn!(host = %self.host, "an agent channel we did not ask for, closed");
-            session.close(channel);
-        }
-        Ok(())
-    }
-
-    async fn data(
-        &mut self,
-        channel: ChannelId,
-        data: &[u8],
+        channel: Channel<client::Msg>,
+        reply: client::ChannelOpenHandle,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
-        if !self.agent_channels.contains(&channel) {
-            return Ok(());
-        }
-        if let Some(tx) = &self.forward_tx {
-            let _ = tx.try_send(ForwardMsg::Agent(AgentEvent::Data(channel, data.to_vec())));
-        }
-        Ok(())
-    }
-
-    async fn channel_close(
-        &mut self,
-        channel: ChannelId,
-        _session: &mut client::Session,
-    ) -> Result<(), Self::Error> {
-        if !self.agent_channels.remove(&channel) {
-            return Ok(());
-        }
-        if let Some(tx) = &self.forward_tx {
-            let _ = tx.try_send(ForwardMsg::Agent(AgentEvent::Closed(channel)));
+        match self.forward_tx.as_ref().filter(|_| self.is_agent_forwarded) {
+            Some(tx) => {
+                let _ = tx.try_send(ForwardMsg::Agent { channel, reply });
+            }
+            None => {
+                tracing::warn!(host = %self.host, "an agent channel we did not ask for, refused")
+            }
         }
         Ok(())
     }
@@ -5393,14 +5745,23 @@ impl client::Handler for ClientHandler {
 mod resume_tests;
 
 #[cfg(test)]
+mod key_tests;
+
+#[cfg(test)]
+mod server_tests;
+
+#[cfg(test)]
+pub(crate) fn ed25519_key() -> keys::PrivateKey {
+    let seed = rand::random::<[u8; 32]>();
+    keys::ssh_key::private::Ed25519Keypair::from_seed(&seed).into()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     fn new_public_key() -> PublicKey {
-        keys::key::KeyPair::generate_ed25519()
-            .unwrap()
-            .clone_public_key()
-            .unwrap()
+        ed25519_key().public_key().clone()
     }
 
     #[test]
@@ -5415,18 +5776,16 @@ mod tests {
     #[test]
     fn a_different_key_in_known_hosts_is_a_changed_key() {
         let (recorded, presented) = (new_public_key(), new_public_key());
-        let expected = KnownHosts::Changed(format!("SHA256:{}", recorded.fingerprint()));
+        let expected = KnownHosts::Changed(fingerprint_text(&recorded));
         assert_eq!(known_hosts_verdict(&[recorded], &presented), expected);
     }
 
     #[test]
     fn a_key_of_another_type_in_known_hosts_is_a_changed_key() {
         let recorded = new_public_key();
-        let presented = keys::key::KeyPair::generate_rsa(1024, keys::key::SignatureHash::SHA2_256)
-            .unwrap()
-            .clone_public_key()
-            .unwrap();
-        let expected = KnownHosts::Changed(format!("SHA256:{}", recorded.fingerprint()));
+        let rsa = include_str!("../tests/fixtures/keys/rsa.pub");
+        let presented = PublicKey::from_openssh(rsa).unwrap();
+        let expected = KnownHosts::Changed(fingerprint_text(&recorded));
         assert_eq!(known_hosts_verdict(&[recorded], &presented), expected);
     }
 
@@ -5492,12 +5851,33 @@ mod tests {
     }
 
     #[test]
-    fn a_new_password_prompt_is_not_answered_with_the_stored_one() {
-        assert!(asks_for_stored_password("Password: "));
-        assert!(asks_for_stored_password("(current) UNIX password: "));
-        assert!(!asks_for_stored_password("New password: "));
-        assert!(!asks_for_stored_password("Retype new UNIX password: "));
-        assert!(!asks_for_stored_password("Verification code: "));
+    fn only_prompts_of_a_sign_in_are_answered() {
+        let known = |texts: &[&str]| {
+            let prompt = |text: &&str| client::Prompt {
+                prompt: text.to_string(),
+                echo: text.contains("shown"),
+            };
+            let known = known_prompts(&texts.iter().map(prompt).collect::<Vec<_>>());
+            (known.password, known.code)
+        };
+        assert_eq!(known(&[]), (None, None));
+        assert_eq!(known(&["Password: "]), (Some(0), None));
+        assert_eq!(known(&["Password (shown): "]), (None, None));
+        assert_eq!(known(&["New password: "]), (None, None));
+        assert_eq!(
+            known(&["Password: ", "Verification code: "]),
+            (Some(0), Some(1))
+        );
+        // Two of a kind: which one is meant is not known.
+        assert_eq!(known(&["Token: ", "Verification code: "]), (None, None));
+        assert_eq!(
+            known(&["Password: ", "Password: ", "OTP: "]),
+            (None, Some(2))
+        );
+        assert_eq!(
+            known(&["Password: ", "New password: ", "OTP: "]),
+            (None, Some(2))
+        );
     }
 
     #[test]

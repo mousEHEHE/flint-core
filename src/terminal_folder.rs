@@ -150,7 +150,7 @@ fn parse_osc7(report: &[u8]) -> Option<(String, ShellFolder)> {
 
 /// `None` for a path that is not UTF-8. A `%` without two hex digits stands for itself:
 /// some shells send the path as it is.
-fn percent_decode(text: &[u8]) -> Option<String> {
+pub(crate) fn percent_decode(text: &[u8]) -> Option<String> {
     let hex = |at: usize| (*text.get(at)? as char).to_digit(16);
     let mut decoded = Vec::with_capacity(text.len());
     let mut at = 0;

@@ -1,0 +1,444 @@
+//! The client against a server that behaves unusually: several sign-in steps, channels
+//! nobody asked for.
+
+use russh::server::{self, Auth, ChannelOpenHandle, Msg, Session, VerifiedPublicKey};
+use russh::{Channel, MethodKind, MethodSet};
+
+use super::*;
+
+/// Accepts any key, then wants `second` as well. Once in, opens channels to the client.
+struct OddServer {
+    second: Option<MethodKind>,
+    /// What came of each channel the server opened.
+    opened: async_channel::Sender<(&'static str, bool)>,
+}
+
+impl OddServer {
+    /// A right key alone is enough, or half of the sign-in.
+    fn after_key(&self) -> Auth {
+        match self.second {
+            Some(method) => Auth::Reject {
+                proceed_with_methods: Some(MethodSet::from(&[method][..])),
+                partial_success: true,
+            },
+            None => Auth::Accept,
+        }
+    }
+}
+
+impl server::Handler for OddServer {
+    type Error = russh::Error;
+
+    async fn auth_publickey(
+        &mut self,
+        _: &str,
+        _: VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        Ok(self.after_key())
+    }
+
+    async fn auth_password(&mut self, _: &str, password: &str) -> Result<Auth, Self::Error> {
+        Ok(match password {
+            "second" => Auth::Accept,
+            _ => Auth::reject(),
+        })
+    }
+
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        _: &str,
+        _: &str,
+        response: Option<server::Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        let Some(mut answers) = response else {
+            return Ok(Auth::Partial {
+                name: "".into(),
+                instructions: "".into(),
+                prompts: vec![("Code: ".into(), true)].into(),
+            });
+        };
+        Ok(match answers.next().as_deref() {
+            Some(b"second") => Auth::Accept,
+            _ => Auth::reject(),
+        })
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        let (handle, opened) = (session.handle(), self.opened.clone());
+        tokio::spawn(async move {
+            let agent = handle.channel_open_agent().await.is_ok();
+            let _ = opened.send(("agent", agent)).await;
+            let tcp = handle.channel_open_forwarded_tcpip("127.0.0.1", 80, "127.0.0.1", 1);
+            let _ = opened.send(("forward", tcp.await.is_ok())).await;
+            let x11 = handle.channel_open_x11("127.0.0.1", 1).await.is_ok();
+            let _ = opened.send(("x11", x11)).await;
+            let session = handle.channel_open_session().await.is_ok();
+            let _ = opened.send(("session", session)).await;
+        });
+        Ok(())
+    }
+}
+
+/// Signs in with a key and gives `answer` to every question. Returns the result, the
+/// questions asked, and what came of the channels the server opened.
+async fn sign_in(
+    second: Option<MethodKind>,
+    answer: &str,
+) -> (
+    Result<SshConnection, AuthError>,
+    Vec<String>,
+    async_channel::Receiver<(&'static str, bool)>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (opened, opened_rx) = async_channel::unbounded();
+    let mut config = server::Config::default();
+    config.keys = vec![ed25519_key()];
+    config.auth_rejection_time = Duration::ZERO;
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let server = OddServer { second, opened };
+        let session = server::run_stream(Arc::new(config), stream, server).await;
+        let _ = session.unwrap().await;
+    });
+
+    let key = ed25519_key().to_openssh(keys::ssh_key::LineEnding::LF);
+    let connection = SshConnection::spawn(SshRoute {
+        jumps: Vec::new(),
+        target: SshHop {
+            entry_id: "test".into(),
+            label: String::new(),
+            host: "127.0.0.1".into(),
+            port,
+            username: "test".into(),
+            credential: AuthCredential::PrivateKey {
+                pem: key.unwrap(),
+                passphrase: None,
+            },
+            expected_host_key: None,
+            totp: None,
+            forward_agent: false,
+        },
+        proxy: None,
+    });
+    let events = connection.subscribe_events();
+    let mut asked = Vec::new();
+    loop {
+        match events.recv().await.unwrap() {
+            SshConnectionEvent::Connected => return (Ok(connection), asked, opened_rx),
+            SshConnectionEvent::AuthFailed { error, .. } => return (Err(error), asked, opened_rx),
+            SshConnectionEvent::HostKeyPrompt(prompt) => prompt.reply.send(true).unwrap(),
+            SshConnectionEvent::AuthPrompt(prompt) => {
+                asked.extend(prompt.fields.iter().map(|field| field.text.clone()));
+                let _ = prompt.reply.send(Some(vec![Zeroizing::new(answer.into())]));
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_and_then_a_code_sign_in() {
+    let (result, asked, _) = sign_in(Some(MethodKind::KeyboardInteractive), "second").await;
+    assert!(result.is_ok());
+    assert_eq!(asked, ["Code: "]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_and_then_a_password_sign_in() {
+    let (result, asked, _) = sign_in(Some(MethodKind::Password), "second").await;
+    assert!(result.is_ok());
+    assert_eq!(asked, ["Password: "]);
+
+    let (result, asked, _) = sign_in(Some(MethodKind::Password), "wrong").await;
+    assert!(matches!(result, Err(AuthError::KbdInteractiveRejected)));
+    assert_eq!(asked.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn channels_nobody_asked_for_are_refused() {
+    let (connection, _, opened) = sign_in(None, "").await;
+    let connection = connection.unwrap();
+    // The server opens its channels when it sees this one; what comes of it is no matter.
+    let _exec = connection.open_exec("true".into()).await;
+    for kind in ["agent", "forward", "x11", "session"] {
+        let answer = tokio::time::timeout(Duration::from_secs(10), opened.recv()).await;
+        assert_eq!(answer.unwrap().unwrap(), (kind, false));
+    }
+}
+
+const CODE_SECRET: &str = "otpauth://totp/x?secret=";
+
+/// Wants a password it always refuses or a key, and then `prompts` answered.
+struct CodeServer {
+    prompts: Vec<&'static str>,
+    secret: TotpSecret,
+    /// Whether a refused answer may be given again.
+    can_ask_again: bool,
+    answers: async_channel::Sender<Vec<String>>,
+}
+
+impl CodeServer {
+    fn go_on_with(method: MethodKind, partial_success: bool) -> Auth {
+        Auth::Reject {
+            proceed_with_methods: Some(MethodSet::from(&[method][..])),
+            partial_success,
+        }
+    }
+
+    fn is_right(&self, prompt: &str, answer: &str) -> bool {
+        match prompt_kind(prompt) {
+            PromptKind::Code => {
+                let now = std::time::SystemTime::now();
+                [now, now - Duration::from_secs(2)]
+                    .iter()
+                    .any(|at| self.secret.code_at(*at).0.as_str() == answer)
+            }
+            _ => answer == "pw",
+        }
+    }
+}
+
+impl server::Handler for CodeServer {
+    type Error = russh::Error;
+
+    async fn auth_publickey(
+        &mut self,
+        _: &str,
+        _: VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        Ok(Self::go_on_with(MethodKind::KeyboardInteractive, true))
+    }
+
+    async fn auth_password(&mut self, _: &str, _: &str) -> Result<Auth, Self::Error> {
+        Ok(Self::go_on_with(MethodKind::KeyboardInteractive, false))
+    }
+
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        _: &str,
+        _: &str,
+        response: Option<server::Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        let Some(answers) = response else {
+            let prompts = self.prompts.iter().map(|text| ((*text).into(), false));
+            return Ok(Auth::Partial {
+                name: "".into(),
+                instructions: "".into(),
+                prompts: prompts.collect::<Vec<_>>().into(),
+            });
+        };
+        let answers: Vec<String> = answers
+            .map(|answer| String::from_utf8_lossy(&answer).into_owned())
+            .collect();
+        let is_right = answers.len() == self.prompts.len()
+            && (self.prompts.iter().zip(&answers)).all(|(p, a)| self.is_right(p, a));
+        let _ = self.answers.send(answers).await;
+        Ok(match (is_right, self.can_ask_again) {
+            (true, _) => Auth::Accept,
+            (false, true) => Self::go_on_with(MethodKind::KeyboardInteractive, false),
+            (false, false) => Self::go_on_with(MethodKind::PublicKey, false),
+        })
+    }
+}
+
+/// A sign-in to a [`CodeServer`], and what the server was answered.
+async fn code_sign_in(
+    prompts: &[&'static str],
+    credential: AuthCredential,
+    (secret, server_secret): (&str, &str),
+    can_ask_again: bool,
+) -> (SshConnection, async_channel::Receiver<Vec<String>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (answers, answers_rx) = async_channel::unbounded();
+    let server = CodeServer {
+        prompts: prompts.to_vec(),
+        secret: TotpSecret::parse(server_secret).unwrap(),
+        can_ask_again,
+        answers,
+    };
+    let mut config = server::Config::default();
+    config.keys = vec![ed25519_key()];
+    config.auth_rejection_time = Duration::ZERO;
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let session = server::run_stream(Arc::new(config), stream, server).await;
+        let _ = session.unwrap().await;
+    });
+    let connection = SshConnection::spawn(SshRoute {
+        jumps: Vec::new(),
+        target: SshHop {
+            entry_id: "test".into(),
+            label: String::new(),
+            host: "127.0.0.1".into(),
+            port,
+            username: "test".into(),
+            credential,
+            expected_host_key: None,
+            totp: Some(TotpSecret::parse(secret).unwrap()),
+            forward_agent: false,
+        },
+        proxy: None,
+    });
+    (connection, answers_rx)
+}
+
+fn some_key() -> AuthCredential {
+    let key = ed25519_key().to_openssh(keys::ssh_key::LineEnding::LF);
+    AuthCredential::PrivateKey {
+        pem: key.unwrap(),
+        passphrase: None,
+    }
+}
+
+/// How a sign-in went on.
+#[derive(Default)]
+struct Course {
+    asked: Vec<String>,
+    notes: Vec<String>,
+    waits: usize,
+}
+
+/// Follows a sign-in to its end, giving `answer` to every question.
+async fn follow(
+    connection: &SshConnection,
+    answer: impl Fn(&str) -> String,
+) -> (Result<(), AuthError>, Course) {
+    let events = connection.subscribe_events();
+    let mut course = Course::default();
+    loop {
+        match events.recv().await.unwrap() {
+            SshConnectionEvent::Connected => return (Ok(()), course),
+            SshConnectionEvent::AuthFailed { error, .. } => return (Err(error), course),
+            SshConnectionEvent::HostKeyPrompt(prompt) => prompt.reply.send(true).unwrap(),
+            SshConnectionEvent::WaitingForCode { .. } => course.waits += 1,
+            SshConnectionEvent::AuthPrompt(prompt) => {
+                let texts = prompt.fields.iter().map(|field| field.text.clone());
+                let answers = prompt
+                    .fields
+                    .iter()
+                    .map(|f| Zeroizing::new(answer(&f.text)));
+                let answers = answers.collect();
+                course.asked.extend(texts);
+                course.notes.push(prompt.instructions.clone());
+                let _ = prompt.reply.send(Some(answers));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn no_answer(_: &str) -> String {
+    String::new()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_code_secret_answers_the_second_step() {
+    let secret = &format!("{CODE_SECRET}MFSWCYLBMFQWCYLB&digits=8");
+    let prompts = ["Verification code: "];
+    let (connection, _) = code_sign_in(&prompts, some_key(), (secret, secret), true).await;
+    let (result, course) = follow(&connection, no_answer).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert!(course.asked.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mixed_request_asks_only_for_what_is_not_known() {
+    let prompts = ["Password: ", "Verification code: "];
+    let secret = &format!("{CODE_SECRET}MJRGEYTCMJRGEYTC&digits=8");
+    let password = AuthCredential::Password(Zeroizing::new("pw".into()));
+    let (connection, answers) = code_sign_in(&prompts, password, (secret, secret), true).await;
+    let (result, course) = follow(&connection, no_answer).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert!(course.asked.is_empty());
+    assert_eq!(answers.recv().await.unwrap()[0], "pw");
+
+    let secret = &format!("{CODE_SECRET}MNRWGY3DMNRWGY3D&digits=8");
+    let (connection, _) = code_sign_in(&prompts, some_key(), (secret, secret), true).await;
+    let (result, course) = follow(&connection, |_| "pw".to_string()).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(course.asked, ["Password: "]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_code_is_tried_once_and_then_the_user_is_asked() {
+    let wrong = &format!("{CODE_SECRET}MRSGIZDEMRSGIZDE&digits=8");
+    let right = &format!("{CODE_SECRET}MVSWKZLFMVSWKZLF&digits=8");
+    let prompts = ["Verification code: "];
+    let (connection, answers) = code_sign_in(&prompts, some_key(), (wrong, right), true).await;
+    let typed = |_: &str| {
+        let secret = TotpSecret::parse(right).unwrap();
+        secret.code_at(std::time::SystemTime::now()).0.to_string()
+    };
+    let (result, course) = follow(&connection, typed).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(course.asked, prompts);
+    assert_eq!(course.notes, [CODE_REFUSED_NOTE]);
+    assert_eq!(answers.len(), 2);
+
+    // Wrong again, by hand: that is the end.
+    let wrong = &format!("{CODE_SECRET}MZTGMZTGMZTGMZTG&digits=8");
+    let (connection, answers) = code_sign_in(&prompts, some_key(), (wrong, right), true).await;
+    let (result, _) = follow(&connection, no_answer).await;
+    assert!(matches!(result, Err(AuthError::KbdInteractiveRejected)));
+    assert_eq!(answers.len(), 2);
+
+    let wrong = &format!("{CODE_SECRET}M5TWOZ3HM5TWOZ3H&digits=8");
+    let (connection, _) = code_sign_in(&prompts, some_key(), (wrong, right), false).await;
+    let (result, course) = follow(&connection, no_answer).await;
+    let error = result.unwrap_err();
+    assert!(matches!(error, AuthError::CodeRefused));
+    assert!(error.to_string().contains("clock"));
+    assert!(course.asked.is_empty());
+}
+
+/// As right after a reconnect: the code of this period is spent.
+async fn sign_in_with_a_spent_code(
+    secret: &str,
+) -> (SshConnection, async_channel::Receiver<Vec<String>>) {
+    let _ = TotpSecret::parse(secret)
+        .unwrap()
+        .claim_code(std::time::SystemTime::now());
+    code_sign_in(&["Token: "], some_key(), (secret, secret), true).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_the_connection_ends_the_wait_for_a_code() {
+    let secret = &format!("{CODE_SECRET}NBUGQ2DINBUGQ2DI&period=120");
+    let (connection, answers) = sign_in_with_a_spent_code(secret).await;
+    let events = connection.subscribe_events();
+    loop {
+        match events.recv().await.unwrap() {
+            SshConnectionEvent::WaitingForCode { entry_id, wait } => {
+                assert_eq!(entry_id, "test");
+                assert!(wait <= Duration::from_secs(120));
+                break;
+            }
+            SshConnectionEvent::HostKeyPrompt(prompt) => prompt.reply.send(true).unwrap(),
+            _ => panic!("no wait"),
+        }
+    }
+    drop((connection, events));
+    // The server's side ends with the connection, so nothing is left waiting.
+    let ended = tokio::time::timeout(Duration::from_secs(3), answers.recv()).await;
+    assert!(ended.expect("the connection is still open").is_err());
+}
+
+/// Run by hand, it takes up to a minute: longer than the limit on a sign-in.
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spent_code_is_followed_by_the_next_one() {
+    let secret = &format!("{CODE_SECRET}NFUWS2LJNFUWS2LJ&period=60");
+    let (connection, answers) = sign_in_with_a_spent_code(secret).await;
+    let (result, course) = follow(&connection, no_answer).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert!(course.waits > 0 && course.asked.is_empty());
+    assert_eq!(answers.len(), 1);
+}

@@ -1,6 +1,6 @@
 //! Port forwarding: the accept loops, the SOCKS5 server and the byte pumps.
-//! The russh `Handle` is not `Clone` and `tcpip_forward` needs `&mut self`, so it
-//! stays in `ssh::run_connection`; tasks here ask for channels via [`ForwardMsg`].
+//! The russh `Handle` is not `Clone`, so it stays in `ssh::run_connection`; tasks here
+//! ask for channels via [`ForwardMsg`].
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -36,6 +36,7 @@ pub(crate) enum ForwardMsg {
     /// A channel the server opened for one of our `-R` ports.
     Inbound {
         channel: Channel<client::Msg>,
+        reply: client::ChannelOpenHandle,
         connected_address: String,
         connected_port: u16,
     },
@@ -48,8 +49,11 @@ pub(crate) enum ForwardMsg {
         forward_id: String,
         reason: String,
     },
-    /// Agent forwarding, which reaches the session handle the same way.
-    Agent(crate::agent_forward::AgentEvent),
+    /// A program on the server wants our agent, see [`crate::agent_forward`].
+    Agent {
+        channel: Channel<client::Msg>,
+        reply: client::ChannelOpenHandle,
+    },
 }
 
 /// Owned by `ssh::run_connection`.
@@ -259,11 +263,8 @@ async fn pump(
 
     let mut ssh = channel.into_stream();
     tokio::select! {
-        _ = stop_rx.recv() => {
-            // `into_stream` took the Channel and its `close()`; an EOF makes the
-            // server close it for us.
-            let _ = ssh.shutdown().await;
-        }
+        // Dropping the stream closes its channel.
+        _ = stop_rx.recv() => {}
         copied = tokio::io::copy_bidirectional(&mut tcp, &mut ssh) => {
             match copied {
                 Ok((to_server, to_client)) => tracing::debug!(

@@ -5,10 +5,10 @@ use std::{
 
 use crate::vault::{
     error::VaultError,
-    format::{VaultFile, VAULT_VERSION},
+    format::{KdfParams, VaultFile, VAULT_VERSION},
 };
 
-const MAX_VAULT_SIZE: u64 = 64 * 1024 * 1024;
+pub(super) const MAX_VAULT_SIZE: u64 = 64 * 1024 * 1024;
 
 // Upper limits only: a damaged or planted file must not make Argon2 ask for
 // terabytes of memory before the password is even checked.
@@ -42,13 +42,17 @@ pub fn read_vault(path: &Path) -> Result<VaultFile, VaultError> {
     let vault: VaultFile = ciborium::from_reader(&data[..])
         .map_err(|e| VaultError::Corrupted(format!("CBOR decode: {e}")))?;
 
-    let kdf = &vault.kdf_params;
+    check_kdf_cost(&vault.kdf_params)?;
+
+    Ok(vault)
+}
+
+pub(super) fn check_kdf_cost(kdf: &KdfParams) -> Result<(), VaultError> {
     if kdf.m_cost > MAX_KDF_MEMORY_KIB || kdf.t_cost > MAX_KDF_PASSES || kdf.p_cost > MAX_KDF_LANES
     {
         return Err(VaultError::Corrupted("KDF cost is out of range".into()));
     }
-
-    Ok(vault)
+    Ok(())
 }
 
 pub fn write_vault(path: &Path, vault: &VaultFile) -> Result<(), VaultError> {
@@ -59,11 +63,15 @@ pub fn write_vault(path: &Path, vault: &VaultFile) -> Result<(), VaultError> {
     let mut buf = Vec::new();
     ciborium::into_writer(vault, &mut buf)
         .map_err(|e| VaultError::Corrupted(format!("CBOR encode: {e}")))?;
+    write_atomically(path, &buf)
+}
 
+/// The file is complete or not there, and on Unix only its owner reads it.
+pub(super) fn write_atomically(path: &Path, data: &[u8]) -> Result<(), VaultError> {
     #[cfg(unix)]
-    atomic_write_unix(path, &buf)?;
+    atomic_write_unix(path, data)?;
     #[cfg(windows)]
-    atomic_write_windows(path, &buf)?;
+    atomic_write_windows(path, data)?;
     #[cfg(not(any(unix, windows)))]
     compile_error!("unsupported platform");
 

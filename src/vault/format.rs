@@ -88,6 +88,9 @@ pub struct VaultPayload {
     /// `None` until some device uploads its settings.
     #[serde(default)]
     pub settings: Option<SettingsState>,
+    /// Oldest first.
+    #[serde(default)]
+    pub(crate) trash: Vec<crate::vault::sync::trash::TrashItem>,
 }
 
 /// The app settings that follow the user across devices, synced with the personal vault.
@@ -432,6 +435,17 @@ pub struct SshKey {
     pub updated_at: i64,
 }
 
+impl SshKey {
+    /// `public_key` for a place outside flint. The stored one names an RSA key after a
+    /// signature, which is no key type, and must stay so: old builds derive the same text.
+    pub fn public_line(&self) -> String {
+        match self.public_key.split_once(' ') {
+            Some(("rsa-sha2-256" | "rsa-sha2-512", blob)) => format!("ssh-rsa {blob}"),
+            _ => self.public_key.clone(),
+        }
+    }
+}
+
 impl fmt::Debug for SshKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SshKey")
@@ -683,6 +697,17 @@ pub struct ServerEntry {
     /// the first one dialled. Never run for a team host.
     #[serde(default)]
     pub proxy_command: Option<String>,
+    // A field from here on is left out while unset: a record without it must keep its old
+    // bytes, or every host would look edited after an update. See `sync::RECORD_FORMAT`.
+    /// Index into the app's host colours; one it does not know means no colour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<u8>,
+    /// Secret for one-time codes. Never kept for a team host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp: Option<String>,
+    /// The terminal opens in a tmux session on the host.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_tmux: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -715,6 +740,9 @@ impl fmt::Debug for ServerEntry {
                 "proxy_command",
                 &self.proxy_command.as_ref().map(|_| "[set]"),
             )
+            .field("color", &self.color)
+            .field("totp", &self.totp.as_ref().map(|_| "[redacted]"))
+            .field("is_tmux", &self.is_tmux)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
             .finish_non_exhaustive()
@@ -726,6 +754,7 @@ impl ServerEntry {
     /// on this computer goes.
     pub fn drop_team_options(&mut self) {
         self.proxy_command = None;
+        self.totp = None;
         self.forward_agent = false;
         for forward in &mut self.forwards {
             forward.auto_start = false;

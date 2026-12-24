@@ -531,6 +531,7 @@ pub async fn handle_shell_commands(
         event_tx,
         tab_visibility,
         Arc::default(),
+        Vec::new(),
     )
     .await
 }
@@ -543,7 +544,9 @@ pub(crate) async fn run_shell(
     event_tx: Sender<ShellEvent>,
     mut tab_visibility: watch::Receiver<bool>,
     signals: Arc<ShellSignals>,
+    first_output: Vec<u8>,
 ) {
+    let mut first_output = Some(first_output).filter(|output| !output.is_empty());
     let mut screen = Screen {
         emulator: None,
         cmd_rx,
@@ -641,7 +644,12 @@ pub(crate) async fn run_shell(
                 }
             }
 
-            event = link.recv_until(emulator.sync_deadline()) => {
+            event = async {
+                match first_output.take() {
+                    Some(output) => LinkEvent::Output(output),
+                    None => link.recv_until(emulator.sync_deadline()).await,
+                }
+            } => {
                 match event {
                     LinkEvent::Output(_) | LinkEvent::SyncExpired => {
                         let mut output = Vec::new();

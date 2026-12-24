@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use russh::{client, Channel, ChannelMsg};
 use tokio::io::AsyncWriteExt as _;
-use tokio::sync::{oneshot, RwLock};
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
@@ -109,7 +109,7 @@ fn script(mark: &str, has_password: bool) -> String {
 
 /// Lives as long as the root session: it carries its bytes.
 pub(crate) async fn run<H: client::Handler + 'static>(
-    handle: Rc<RwLock<client::Handle<H>>>,
+    handle: Rc<client::Handle<H>>,
     request: RootSftpRequest,
 ) {
     let RootSftpRequest {

@@ -1,3 +1,4 @@
+pub mod backup;
 pub mod error;
 pub mod format;
 
@@ -15,6 +16,7 @@ pub use format::{
     SnippetUsage, SshKey, SshKeySummary, Tag, MAX_JUMP_HOSTS,
 };
 pub use recovery::RecoveryPhrase;
+pub use sync::trash::{TrashReason, TrashSummary, TRASH_DAYS};
 
 use std::path::{Path, PathBuf};
 
@@ -335,6 +337,7 @@ impl VaultManager {
             joins: Vec::new(),
             sidebar: Default::default(),
             settings: None,
+            trash: Vec::new(),
         };
         let enc_payload = Self::encrypt_payload(dek, &payload)?;
 
@@ -558,6 +561,12 @@ impl VaultManager {
             .collect())
     }
 
+    /// The colour index of every host that has one.
+    pub fn entry_colors(&self) -> std::collections::HashMap<Uuid, u8> {
+        let entries = self.payload.entries.iter();
+        entries.filter_map(|e| Some((e.id, e.color?))).collect()
+    }
+
     /// The "parent / child" display path of a group. `None` when the id doesn't resolve.
     fn group_path_name(&self, id: Uuid) -> Option<String> {
         let mut parts = Vec::new();
@@ -595,13 +604,14 @@ impl VaultManager {
         Ok(out)
     }
 
-    pub fn add_entry(&mut self, entry: ServerEntry) -> Result<(), VaultError> {
+    pub fn add_entry(&mut self, mut entry: ServerEntry) -> Result<(), VaultError> {
         self.check_jump_link(entry.id, entry.jump_host)?;
+        self.drop_team_secret(&mut entry);
         self.payload.entries.push(entry);
         self.save()
     }
 
-    pub fn update_entry(&mut self, entry: ServerEntry) -> Result<(), VaultError> {
+    pub fn update_entry(&mut self, mut entry: ServerEntry) -> Result<(), VaultError> {
         let pos = self
             .payload
             .entries
@@ -609,6 +619,7 @@ impl VaultManager {
             .position(|e| e.id == entry.id)
             .ok_or(VaultError::EntryNotFound(entry.id))?;
         self.check_jump_link(entry.id, entry.jump_host)?;
+        self.drop_team_secret(&mut entry);
         let id = entry.id;
         let key_id = match &entry.auth {
             AuthMethod::PrivateKey { key_id } => Some(*key_id),
@@ -743,6 +754,7 @@ impl VaultManager {
     /// failing. The remove dialog names them first, see `AppView::show_remove_dialog`.
     pub fn delete_entry(&mut self, id: Uuid) -> Result<(), VaultError> {
         let id = self.current_id(id);
+        self.payload.keep_in_trash(id, TrashReason::DeletedHere);
         let before = self.payload.entries.len();
         self.payload.entries.retain(|e| e.id != id);
         if self.payload.entries.len() == before {
@@ -979,6 +991,7 @@ impl VaultManager {
     }
 
     pub fn delete_key(&mut self, id: Uuid) -> Result<(), VaultError> {
+        self.payload.keep_in_trash(id, TrashReason::DeletedHere);
         let before = self.payload.keys.len();
         self.payload.keys.retain(|k| k.id != id);
         if self.payload.keys.len() == before {
@@ -1058,6 +1071,7 @@ impl VaultManager {
 
     /// Also resets the global default and per-host `Use(id)` overrides that point at it.
     pub fn delete_proxy(&mut self, id: Uuid) -> Result<(), VaultError> {
+        self.payload.keep_in_trash(id, TrashReason::DeletedHere);
         let before = self.payload.proxies.len();
         self.payload.proxies.retain(|p| p.id != id);
         if self.payload.proxies.len() == before {
@@ -1372,6 +1386,7 @@ impl VaultManager {
     }
 
     pub fn delete_snippet(&mut self, id: Uuid) -> Result<(), VaultError> {
+        self.payload.keep_in_trash(id, TrashReason::DeletedHere);
         let before = self.payload.snippets.len();
         self.payload.snippets.retain(|s| s.id != id);
         if self.payload.snippets.len() == before {
@@ -1484,6 +1499,7 @@ impl VaultManager {
         mut payload: VaultPayload,
     ) -> Self {
         payload.fill_public_keys();
+        let is_trimmed = payload.trim_trash();
         let boxed = Box::new(*dek);
         memory::lock_memory(boxed.as_ref().as_ptr(), 32);
 
@@ -1496,7 +1512,7 @@ impl VaultManager {
             enc_dek_by_recovery,
             payload,
             is_deferring_saves: false,
-            is_save_pending: false,
+            is_save_pending: is_trimmed,
         }
     }
 
@@ -1564,7 +1580,7 @@ fn openssh_form(
 }
 
 fn new_ed25519_pem(comment: &str) -> Result<zeroize::Zeroizing<String>, VaultError> {
-    use ssh_key::private::{Ed25519Keypair, KeypairData};
+    use keys::ssh_key::{self, private::Ed25519Keypair, private::KeypairData};
     let seed = zeroize::Zeroizing::new(rand::random::<[u8; 32]>());
     let keypair = KeypairData::Ed25519(Ed25519Keypair::from_seed(&seed));
     ssh_key::PrivateKey::new(keypair, comment)
@@ -1581,16 +1597,25 @@ struct KeyMetadata {
 fn derive_key_metadata(pem: &str, passphrase: Option<&str>) -> Result<KeyMetadata, VaultError> {
     use keys::PublicKeyBase64;
     let pass_str = passphrase.filter(|p| !p.is_empty());
-    let key_pair = keys::decode_secret_key(pem, pass_str)
-        .map_err(|e| VaultError::InvalidKey(e.to_string()))?;
-    let pub_key = key_pair
-        .clone_public_key()
+    let key = keys::decode_secret_key(pem, pass_str)
         .map_err(|e| VaultError::InvalidKey(e.to_string()))?;
     Ok(KeyMetadata {
-        fingerprint: format!("SHA256:{}", pub_key.fingerprint()),
-        key_type: key_type_display(&key_pair, &pub_key),
-        public_key: format!("{} {}", pub_key.name(), pub_key.public_key_base64()),
+        fingerprint: crate::ssh::fingerprint_text(key.public_key()),
+        key_type: key_type_display(key.public_key()),
+        public_key: format!("{} {}", stored_key_name(&key, pem), key.public_key_base64()),
     })
+}
+
+/// An RSA key goes by a signature name that depends on the pem. sshd takes these too, and
+/// the text is in synced records, so it stays as the first versions wrote it.
+fn stored_key_name(key: &keys::PrivateKey, pem: &str) -> String {
+    match key.algorithm() {
+        keys::Algorithm::Rsa { .. } if pem.contains("BEGIN OPENSSH PRIVATE KEY") => {
+            "rsa-sha2-512".to_string()
+        }
+        keys::Algorithm::Rsa { .. } => "rsa-sha2-256".to_string(),
+        algorithm => algorithm.to_string(),
+    }
 }
 
 /// Sets `public_key` from the pem, or clears it when the pem cannot be read.
@@ -1604,24 +1629,20 @@ fn fill_public_key(key: &mut SshKey) {
     };
 }
 
-fn key_type_display(pair: &keys::key::KeyPair, pub_key: &keys::key::PublicKey) -> String {
-    use keys::key::{KeyPair, PublicKey};
-    match pair {
-        KeyPair::Ed25519(_) => "Ed25519".to_string(),
-        KeyPair::RSA { .. } => {
-            if let PublicKey::RSA { ref key, .. } = pub_key {
-                let proto = keys::protocol::RsaPublicKey::from(key);
-                format!("RSA {}", proto.modulus.len() * 8)
-            } else {
-                "RSA".to_string()
-            }
-        }
-        KeyPair::EC { ref key } => match key.algorithm() {
-            "ecdsa-sha2-nistp256" => "ECDSA P-256".to_string(),
-            "ecdsa-sha2-nistp384" => "ECDSA P-384".to_string(),
-            "ecdsa-sha2-nistp521" => "ECDSA P-521".to_string(),
-            alg => alg.to_string(),
+fn key_type_display(key: &keys::PublicKey) -> String {
+    use keys::{Algorithm, EcdsaCurve};
+    match key.algorithm() {
+        Algorithm::Ed25519 => "Ed25519".to_string(),
+        Algorithm::Rsa { .. } => match key.key_data().rsa() {
+            Some(rsa) => format!("RSA {}", rsa.key_size().next_multiple_of(8)),
+            None => "RSA".to_string(),
         },
+        Algorithm::Ecdsa { curve } => match curve {
+            EcdsaCurve::NistP256 => "ECDSA P-256".to_string(),
+            EcdsaCurve::NistP384 => "ECDSA P-384".to_string(),
+            EcdsaCurve::NistP521 => "ECDSA P-521".to_string(),
+        },
+        other => other.to_string(),
     }
 }
 
@@ -1685,6 +1706,9 @@ mod tests {
     fn test_entry() -> ServerEntry {
         ServerEntry {
             proxy_command: None,
+            color: None,
+            totp: None,
+            is_tmux: false,
             forward_agent: false,
             id: Uuid::new_v4(),
             label: "Prod web server".into(),
@@ -1750,6 +1774,82 @@ mod tests {
             .add_key_dedup("again".into(), ppk, Some("correct horse".into()))
             .unwrap();
         assert_eq!(again, id);
+    }
+
+    /// The stored texts are part of a synced record, so they stay byte for byte.
+    #[test]
+    fn a_key_keeps_the_texts_stored_with_it() {
+        let fixture = |name: &str| {
+            let path = format!("{}/tests/fixtures/keys/{name}", env!("CARGO_MANIFEST_DIR"));
+            std::fs::read_to_string(path).unwrap()
+        };
+        const ED25519: &str = "SHA256:s7NPzrhhf1ronEk/U2PJ2Rlzg2zLZzy2STgyA5JICOU";
+        const RSA: &str = "SHA256:IkxWZ/cMMcJ8Jbn/FpreX/S8lCXQNy5d869RQmstd5Y";
+        const P256: &str = "SHA256:Fmyi7StccXB+dqT93rz9ua7P21ajMtqJ53cV6OBIzLM";
+        const P384: &str = "SHA256:NClVKpUT03hzp6IArCjVQyo0vRBgbBYrSGJnMiLCkYw";
+        const P521: &str = "SHA256:MyGgAM7jcvT7uJo86vzjxCCLVXXwJhLSdqwQ1JvBid0";
+        for (file, public, fingerprint, shown, name) in [
+            ("ed25519", "ed25519.pub", ED25519, "Ed25519", "ssh-ed25519"),
+            ("rsa", "rsa.pub", RSA, "RSA 2048", "rsa-sha2-512"),
+            ("rsa-pass", "rsa.pub", RSA, "RSA 2048", "rsa-sha2-512"),
+            ("rsa-pkcs1", "rsa.pub", RSA, "RSA 2048", "rsa-sha2-256"),
+            ("rsa-pkcs1-pass", "rsa.pub", RSA, "RSA 2048", "rsa-sha2-256"),
+            ("rsa-pkcs8", "rsa.pub", RSA, "RSA 2048", "rsa-sha2-256"),
+            (
+                "p256",
+                "p256.pub",
+                P256,
+                "ECDSA P-256",
+                "ecdsa-sha2-nistp256",
+            ),
+            (
+                "p384",
+                "p384.pub",
+                P384,
+                "ECDSA P-384",
+                "ecdsa-sha2-nistp384",
+            ),
+            (
+                "p521",
+                "p521.pub",
+                P521,
+                "ECDSA P-521",
+                "ecdsa-sha2-nistp521",
+            ),
+        ] {
+            let metadata = derive_key_metadata(&fixture(file), Some("correct horse"))
+                .or_else(|_| derive_key_metadata(&fixture(file), None))
+                .unwrap_or_else(|e| panic!("{file}: {e}"));
+            let blob = fixture(public);
+            let blob = blob.split(' ').nth(1).unwrap();
+            assert_eq!(metadata.fingerprint, fingerprint, "{file}");
+            assert_eq!(metadata.key_type, shown, "{file}");
+            assert_eq!(metadata.public_key, format!("{name} {blob}"), "{file}");
+        }
+    }
+
+    #[test]
+    fn a_line_that_leaves_flint_names_the_key_type_and_the_stored_text_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut vault, _) = make_vault(dir.path());
+        let fixtures = format!("{}/tests/fixtures/keys", env!("CARGO_MANIFEST_DIR"));
+        for (file, stored_name) in [
+            ("rsa", "rsa-sha2-512 "),
+            ("rsa-pkcs1", "rsa-sha2-256 "),
+            ("ed25519", "ssh-ed25519 "),
+        ] {
+            let pem = std::fs::read_to_string(format!("{fixtures}/{file}")).unwrap();
+            let id = vault.add_key(file.into(), pem, None).unwrap();
+            let key = vault.get_key(id).unwrap();
+            assert!(key.public_key.starts_with(stored_name), "{file}");
+            let public = file.split('-').next().unwrap();
+            let public = std::fs::read_to_string(format!("{fixtures}/{public}.pub")).unwrap();
+            // The .pub file is ssh-keygen's, with a comment behind.
+            assert!(
+                public.starts_with(&format!("{} ", key.public_line())),
+                "{file}"
+            );
+        }
     }
 
     #[test]

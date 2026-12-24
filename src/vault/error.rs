@@ -39,6 +39,12 @@ pub enum VaultError {
     #[error("this group is no longer in the vault")]
     GroupNotFound(Uuid),
 
+    #[error("this is no longer in Recently deleted")]
+    NotInTrash,
+
+    #[error("this belongs to a team vault that is not open here. Sign in to restore it")]
+    TeamVaultClosed,
+
     #[error("{0}")]
     InvalidGroupName(String),
 
