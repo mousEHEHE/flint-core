@@ -8,31 +8,11 @@
 
 use std::ops::Range;
 
-/// Set in every shell a host gives us. Names that are often unset, such as
-/// `TMPDIR` or `EDITOR`, stay out: they would expand to nothing too.
+/// Set in every shell a host gives us. Names that some shells leave unset, such as
+/// `TMPDIR`, `HOSTNAME` or `UID`, stay out: they would expand to nothing too.
 /// `$NF` and `$NR` are awk's.
-const STANDARD: [&str; 21] = [
-    "HOME",
-    "PATH",
-    "USER",
-    "LOGNAME",
-    "SHELL",
-    "PWD",
-    "HOSTNAME",
-    "LANG",
-    "TERM",
-    "UID",
-    "EUID",
-    "PPID",
-    "RANDOM",
-    "SECONDS",
-    "LINENO",
-    "IFS",
-    "SSH_CONNECTION",
-    "SSH_CLIENT",
-    "SSH_TTY",
-    "NF",
-    "NR",
+const STANDARD: [&str; 12] = [
+    "HOME", "PATH", "USER", "LOGNAME", "SHELL", "PWD", "TERM", "PPID", "LINENO", "IFS", "NF", "NR",
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -296,16 +276,55 @@ fn is_set_before(before: &str, name: &str) -> bool {
         return is_set_before(&before[start..], name);
     }
     let code = code.replace("&&", ";").replace("||", ";");
-    let mut statements: Vec<&str> = code.split([';', '\n']).collect();
-    // The one with the use in it: the shell reads the use first.
-    statements.pop();
+    let statements: Vec<&str> = code.split([';', '\n']).collect();
     let mut depth = 0;
-    statements.into_iter().any(|statement| {
+    let mut is_set = false;
+    // Not the last one, with the use in it: the shell reads the use first.
+    for (at, statement) in statements[..statements.len() - 1].iter().enumerate() {
         // What a subshell sets ends with it.
         let is_subshell = depth != 0;
         depth += statement.matches('(').count() as i32 - statement.matches(')').count() as i32;
-        !is_subshell && sets(statement, name)
+        if !is_subshell && sets(statement, name) {
+            is_set = !is_condition_of_ended_loop(&statements, at);
+        }
+    }
+    is_set
+}
+
+/// `while read NAME` ends when there is nothing more to read, and leaves NAME empty.
+fn is_condition_of_ended_loop(statements: &[&str], at: usize) -> bool {
+    let start = statements[..=at]
+        .iter()
+        .rposition(|statement| loop_word(statement).is_some());
+    let Some(start) =
+        start.filter(|at| matches!(loop_word(statements[*at]), Some("while" | "until")))
+    else {
+        return false;
+    };
+    let mut depth = 0;
+    statements[start..].iter().any(|statement| {
+        depth += i32::from(is_loop_start(statement));
+        let ends = statement
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| *word == "done");
+        depth -= ends.count() as i32;
+        depth <= 0
     })
+}
+
+fn is_loop_start(statement: &str) -> bool {
+    loop_word(statement).is_some_and(|word| word != "do")
+}
+
+/// The last of the loop words `statement` begins with: `while` for `do while read A`.
+fn loop_word(statement: &str) -> Option<&str> {
+    const LOOP: [&str; 5] = ["while", "until", "for", "select", "do"];
+    const OTHER: [&str; 6] = ["then", "else", "elif", "if", "{", "!"];
+    statement
+        .split_whitespace()
+        .take_while(|word| LOOP.contains(word) || OTHER.contains(word))
+        .filter(|word| LOOP.contains(word))
+        .last()
 }
 
 /// `NAME=value` alone, `for NAME in …` or `read … NAME`.
@@ -443,6 +462,19 @@ mod tests {
         // Often unset, so they are asked for.
         assert_eq!(asked("ls ${TMPDIR}/*"), ["TMPDIR"]);
         assert_eq!(asked("${HOME_DIR}"), ["HOME_DIR"]);
+        for name in [
+            "HOSTNAME",
+            "LANG",
+            "UID",
+            "EUID",
+            "RANDOM",
+            "SECONDS",
+            "SSH_CONNECTION",
+            "SSH_CLIENT",
+            "SSH_TTY",
+        ] {
+            assert_eq!(asked(&format!("rm -rf /srv/${name}")), [name]);
+        }
     }
 
     #[test]
@@ -471,6 +503,10 @@ mod tests {
             "read -rp 'Which? ' DIR; echo ${DIR}",
             "while read -r DIR; do echo ${DIR}; done < list",
             "while IFS= read -r DIR; do echo ${DIR}; done",
+            "while read -r DIR; do for A in a b; do ls $A; done; echo ${DIR}; done < list",
+            "while true; do read DIR; echo ${DIR}; done; echo ${DIR}",
+            "while read DIR; do :; done; DIR=x; echo ${DIR}",
+            "for DIR in a b; do :; done; echo ${DIR}",
             "if true; then DIR=x; else DIR=y; fi; echo ${DIR}",
             "[ -n a ] && DIR=x; echo ${DIR}",
             "{ DIR=x; }; echo ${DIR}",
@@ -511,6 +547,13 @@ mod tests {
             "DIR=x | cat; ls ${DIR}/*",
             "DIR=x & ls ${DIR}/*",
             "cat list | while read DIR; do :; done; ls ${DIR}/*",
+            // Empty once the loop has read everything.
+            "while read -r DIR; do :; done < list; ls ${DIR}/*",
+            "while read DIR\ndo\n sleep 1 & done\nls ${DIR}/*",
+            "DIR=x; while IFS= read -r DIR; do :; done; ls ${DIR}/*",
+            "for A in a; do while read DIR; do :; done; ls ${DIR}/*; done",
+            "while [ -n x ] && read DIR; do :; done; ls ${DIR}/*",
+            "until ! read DIR; do for A in a; do :; done; done; ls ${DIR}/*",
             // Set in a function that may never run.
             "f() { DIR=x; }; ls ${DIR}/*",
             "function f {\n local DIR=x\n}\nls ${DIR}/*",

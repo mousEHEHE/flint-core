@@ -330,6 +330,7 @@ mod tests {
             color: None,
             totp: None,
             is_tmux: false,
+            had_extras: false,
             forward_agent: false,
             id: uuid::Uuid::new_v4(),
             label: label.into(),

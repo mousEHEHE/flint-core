@@ -1,3 +1,4 @@
+pub mod agent_access;
 pub mod backup;
 pub mod error;
 pub mod format;
@@ -8,6 +9,7 @@ pub mod recovery;
 pub(crate) mod storage;
 pub mod sync;
 
+pub use agent_access::AgentPermission;
 pub use error::VaultError;
 pub use format::{
     resolve_jump_chain, resolve_proxy, ssh_command, AuthMethod, Group, HostSnippet, PortForward,
@@ -338,6 +340,7 @@ impl VaultManager {
             sidebar: Default::default(),
             settings: None,
             trash: Vec::new(),
+            agent_access: Default::default(),
         };
         let enc_payload = Self::encrypt_payload(dek, &payload)?;
 
@@ -620,6 +623,7 @@ impl VaultManager {
             .ok_or(VaultError::EntryNotFound(entry.id))?;
         self.check_jump_link(entry.id, entry.jump_host)?;
         self.drop_team_secret(&mut entry);
+        entry.had_extras |= self.payload.entries[pos].knows_extras();
         let id = entry.id;
         let key_id = match &entry.auth {
             AuthMethod::PrivateKey { key_id } => Some(*key_id),
@@ -1537,6 +1541,7 @@ impl VaultManager {
         if self.is_deferring_saves {
             return Ok(());
         }
+        self.tidy_agent_access();
         let enc_payload = Self::encrypt_payload(self.dek.as_ref(), &self.payload)?;
         let vf = VaultFile {
             version: VAULT_VERSION,
@@ -1709,6 +1714,7 @@ mod tests {
             color: None,
             totp: None,
             is_tmux: false,
+            had_extras: false,
             forward_agent: false,
             id: Uuid::new_v4(),
             label: "Prod web server".into(),

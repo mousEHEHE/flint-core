@@ -23,7 +23,7 @@ pub const MAX_ITEM_BYTES: usize = 64 * 1024;
 
 const ITEM_FORMAT: u8 = 1;
 /// Raise it when a record gets a new field, and name the field in `as_first_format` and
-/// `fill_dropped_fields`: every device then reads its vaults again for what it had dropped.
+/// `ServerEntry::restore_extras`: every device then reads its vaults again for what it had dropped.
 const RECORD_FORMAT: u32 = 1;
 const ITEM_KEY_PURPOSE: &str = "flint items v1";
 const AUTH_KEY_PURPOSE: &str = "flint auth v1";
@@ -301,10 +301,10 @@ impl Record {
             .any(|(os, host_key)| without(os, host_key) == known_hash)
     }
 
-    /// The secret of one-time codes is one person's: a team never gets it.
+    /// See [`ServerEntry::drop_code_secret`].
     fn drop_code_secret(&mut self) {
         if let Record::Entry(entry) = self {
-            entry.totp = None;
+            entry.drop_code_secret();
         }
     }
 
@@ -315,8 +315,17 @@ impl Record {
             entry.color = None;
             entry.totp = None;
             entry.is_tmux = false;
+            entry.had_extras = false;
         }
         record
+    }
+
+    /// See [`ServerEntry::restore_extras`].
+    fn restore_extras(&mut self, other: Option<&Record>) -> bool {
+        match (self, other) {
+            (Record::Entry(entry), Some(Record::Entry(other))) => entry.restore_extras(other),
+            _ => false,
+        }
     }
 
     fn kind(&self) -> &'static str {
@@ -480,6 +489,10 @@ impl VaultPayload {
         let shared = self.sync.as_ref().map(|state| &state.shared);
         let mut records = self.records();
         records.retain(|id, _| shared.and_then(|shared| shared.get(id)).copied() == team_vault);
+        // The last guard: what is sent to a team comes from here.
+        if team_vault.is_some() {
+            records.values_mut().for_each(Record::drop_code_secret);
+        }
         records
     }
 
@@ -627,21 +640,6 @@ impl VaultPayload {
         sidebar.recent = newest_opens(sidebar.recent);
         let is_empty = sidebar.layout.is_none() && sidebar.recent.is_empty();
         (!is_empty).then_some(Record::Sidebar(sidebar))
-    }
-
-    /// A host edited here may lack what an older build dropped from it. Returns whether it did.
-    fn fill_dropped_fields(&mut self, theirs: &Record) -> bool {
-        let Record::Entry(theirs) = theirs else {
-            return false;
-        };
-        let Some(mine) = self.entries.iter_mut().find(|e| e.id == theirs.id) else {
-            return false;
-        };
-        let before = (mine.color, mine.totp.clone(), mine.is_tmux);
-        mine.color = mine.color.or(theirs.color);
-        mine.totp = mine.totp.take().or_else(|| theirs.totp.clone());
-        mine.is_tmux |= theirs.is_tmux;
-        before != (mine.color, mine.totp.clone(), mine.is_tmux)
     }
 
     fn put_record(&mut self, record: Record) {
@@ -1206,10 +1204,15 @@ impl VaultManager {
             skip(ledger, item);
             return false;
         }
+        let mut mine = self.payload.record(item.id);
+        // Out of both before either completes the other: mine may still be the personal version.
         if scope.is_some() {
             theirs.drop_code_secret();
+            mine.iter_mut().for_each(Record::drop_code_secret);
         }
-        let mine = self.payload.record(item.id);
+        let their_hash = theirs.hash();
+        // An older build wrote theirs. The next round sends it whole again.
+        let is_restored = theirs.restore_extras(mine.as_ref());
         let home = self
             .payload
             .sync
@@ -1276,13 +1279,13 @@ impl VaultManager {
                 known.rev == item.rev || known.hash == theirs.as_first_format().hash()
             });
         let is_unchanged_there =
-            known_hash == Some(theirs.hash()) || (is_read_again && mine.is_none());
+            known_hash == Some(their_hash) || (is_read_again && mine.is_none());
         if has_left || is_unchanged_there {
             ledger.items.insert(
                 item.id,
                 SyncedItem {
                     rev: item.rev,
-                    hash: theirs.hash(),
+                    hash: their_hash,
                 },
             );
             return false;
@@ -1326,10 +1329,21 @@ impl VaultManager {
                 item.id,
                 SyncedItem {
                     rev: item.rev,
-                    hash: theirs.hash(),
+                    hash: their_hash,
                 },
             );
-            return is_second_read && self.payload.fill_dropped_fields(&theirs);
+            // Edited here by an older build, or before anybody set one of them.
+            let is_completed = mine
+                .as_mut()
+                .is_some_and(|mine| mine.restore_extras(Some(&theirs)));
+            if let (true, Some(mut mine)) = (is_completed, mine) {
+                // A personal version, and the host is a team's here.
+                if home.is_some() {
+                    mine.drop_code_secret();
+                }
+                self.payload.put_record(mine);
+            }
+            return is_completed;
         }
 
         let is_news_of_a_team = self.is_news_of_a_team(&theirs);
@@ -1346,11 +1360,16 @@ impl VaultManager {
         self.payload.forget_if_back(item.id);
         // Hash as stored, not as received: dropped unknown fields must not read as a local edit.
         if let Some(stored) = self.payload.record(item.id) {
+            let hash = if is_restored {
+                their_hash
+            } else {
+                stored.hash()
+            };
             ledger.items.insert(
                 item.id,
                 SyncedItem {
                     rev: item.rev,
-                    hash: stored.hash(),
+                    hash,
                 },
             );
         }
@@ -1701,7 +1720,7 @@ impl VaultManager {
     /// For a host about to be stored: a team's never holds this person's code secret.
     pub(super) fn drop_team_secret(&self, entry: &mut ServerEntry) {
         if self.is_team_record(entry.id) {
-            entry.totp = None;
+            entry.drop_code_secret();
         }
     }
 
@@ -1716,7 +1735,7 @@ impl VaultManager {
             return Ok(());
         }
         state.shared.insert(entry_id, vault_id);
-        self.entry_mut(entry_id)?.totp = None;
+        self.entry_mut(entry_id)?.drop_code_secret();
         if let AuthMethod::PrivateKey { key_id } = entry.auth {
             self.bring_key(entry_id, key_id, vault_id);
         }
@@ -1980,6 +1999,7 @@ impl VaultManager {
 
 #[cfg(test)]
 mod tests {
+    mod agent_access;
     mod trash;
     mod upgrade;
 
@@ -2023,6 +2043,7 @@ mod tests {
             color: None,
             totp: None,
             is_tmux: false,
+            had_extras: false,
             forward_agent: false,
             id: Uuid::new_v4(),
             label: label.into(),

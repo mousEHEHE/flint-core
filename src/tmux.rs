@@ -57,8 +57,11 @@ if [ -z "$tmux" ]; then echo {MARK}missing; exit; fi
 has_session() {{ "$tmux" -u list-sessions -F '#{{session_name}}' 2>/dev/null | grep -qx {session}; }}
 if has_session; then echo {MARK}attached; else echo {MARK}created; fi
 started=$(date +%s)
-"$tmux" -u new-session -A -s {session} && {{ has_session || [ $(($(date +%s) - started)) -gt 1 ]; }} && exit
-echo 'tmux ended at once, so this is a normal shell.'
+"$tmux" -u new-session -A -s {session}
+status=$?
+lasted=$(($(date +%s) - started))
+[ $status = 0 ] && {{ has_session || [ $lasted -gt 1 ]; }} && exit
+[ $lasted -gt 1 ] || echo 'tmux ended at once, so this is a normal shell.'
 exec "${{SHELL:-/bin/sh}}" -l"#
     )
 }
@@ -121,7 +124,8 @@ impl SshConnection {
         let script = format!(
             "tmux -u display-message -p -t {} \
              '#{{alternate_on}} #{{pane_in_mode}} #{{pane_current_command}} #{{pane_current_path}}'",
-            shell_quote(&format!("{session}:"))
+            // Without the `=`, `flint` also finds `flint-2`.
+            shell_quote(&format!("={session}:"))
         );
         let output = self.run_script(&script, None, PANE_TIMEOUT).await.ok()?;
         parse_pane(output.stdout.lines().next()?)
@@ -188,7 +192,7 @@ mod session_tests {
     use zeroize::Zeroizing;
 
     use super::*;
-    use crate::local_shell::unix::{spawn_pty, LocalPty, PtyEvent};
+    use crate::local_shell::{spawn_pty, LocalPty, PtyEvent};
     use crate::shell::{ShellEvent, ShellHandle};
     use crate::ssh::{AuthCredential, SshConnectionEvent, SshHop, SshRoute};
 
@@ -439,6 +443,8 @@ mod session_tests {
         assert_eq!(start, TmuxStart::Created);
         type_line(&other, "echo other-$((1 + 1))").await;
         wait_for(&other, "other-2").await;
+        assert!(first.tmux_pane("flint-2").await.is_some());
+        assert_eq!(first.tmux_pane("flint").await, None);
         let (shell, start) = open(first.clone(), 1).await;
         assert_eq!(start, TmuxStart::Created);
         // Sent at once, as the startup snippet is.
@@ -505,6 +511,22 @@ mod session_tests {
         wait_for(&shell, "tmux ended at once").await;
         type_line(&shell, "echo alive-$((3 + 3))").await;
         wait_for(&shell, "alive-6").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_killed_later_did_not_end_at_once() {
+        let Some(home) = TestHome::new("") else {
+            return;
+        };
+        let connection = connect(&home, Exec::Run("sh")).await;
+        let opened = connection.open_tmux_shell(24, 80, session_name(1));
+        let (shell, _) = opened.await.unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        type_line(&shell, "tmux kill-server").await;
+        wait_for(&shell, "exited]").await;
+        type_line(&shell, "echo alive-$((3 + 3))").await;
+        let screen = wait_for(&shell, "alive-6").await;
+        assert!(!screen.contains("at once"), "{screen}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

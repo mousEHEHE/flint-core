@@ -120,6 +120,30 @@ fn an_edit_that_loses_to_another_device_can_be_put_back() {
 }
 
 #[test]
+fn a_restored_version_without_a_colour_takes_it_away_everywhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut first, mut second, mut server, web, _) = two_devices_with_hosts(&dir);
+    let colored = ServerEntry {
+        color: Some(3),
+        updated_at: 9,
+        ..first.get_entry(web.id).unwrap()
+    };
+    first.update_entry(colored).unwrap();
+    relabel(&mut second, web.id, "earlier", 5);
+    server.sync(&mut first);
+    server.sync(&mut second);
+    assert_eq!(second.get_entry(web.id).unwrap().color, Some(3));
+
+    restore_newest(&mut second);
+    server.sync(&mut second);
+    server.sync(&mut first);
+    for vault in [&first, &second] {
+        assert_eq!(vault.get_entry(web.id).unwrap().color, None);
+        assert!(!vault.has_unsynced_changes());
+    }
+}
+
+#[test]
 fn a_restored_version_is_newer_than_an_edit_from_a_fast_clock() {
     let dir = tempfile::tempdir().unwrap();
     let (mut first, _, _, web, _) = two_devices_with_hosts(&dir);

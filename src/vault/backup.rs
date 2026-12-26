@@ -303,6 +303,10 @@ pub struct BackupCounts {
     pub jumps_lost: usize,
     /// Forwards that started by themselves and no longer do.
     pub autostarts_off: usize,
+    /// Hosts that forwarded the agent and no longer do.
+    pub agents_off: usize,
+    /// Hosts whose startup snippet was not taken along.
+    pub startups_lost: usize,
 }
 
 impl VaultManager {
@@ -521,6 +525,10 @@ impl VaultManager {
         new.startup_snippet = entry
             .startup_snippet
             .and_then(|id| own_snippets.get(&id).or(ids.snippets.get(&id)).copied());
+        let has_lost_startup = entry.startup_snippet.is_some() && new.startup_snippet.is_none();
+        counts.startups_lost += usize::from(has_lost_startup);
+        // The host could sign with this computer's keys, and the import list does not show it.
+        counts.agents_off += usize::from(std::mem::take(&mut new.forward_agent));
         for forward in &mut new.forwards {
             forward.id = Uuid::new_v4();
             // Nothing an import brings opens a port on this computer before the user says so.

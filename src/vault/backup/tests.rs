@@ -49,6 +49,7 @@ fn host(label: &str) -> ServerEntry {
         color: Some(3),
         totp: Some("CODES".into()),
         is_tmux: true,
+        had_extras: false,
         created_at: 7,
         updated_at: 7,
     }
@@ -178,6 +179,7 @@ fn an_import_into_an_empty_vault_brings_everything_under_new_ids() {
         keys: 2,
         proxies: 2,
         autostarts_off: 1,
+        agents_off: 2,
         ..Default::default()
     };
     assert_eq!(counts, expected);
@@ -210,7 +212,7 @@ fn an_import_into_an_empty_vault_brings_everything_under_new_ids() {
     assert_eq!(options, (Some(3), Some("CODES"), true));
     // As from an ssh config: the command is kept, and nothing opens a port by itself.
     assert_eq!(web.proxy_command.as_deref(), Some("nc %h %p"));
-    assert!(!web.forwards[0].auto_start);
+    assert!(!web.forwards[0].auto_start && !web.forward_agent);
 
     let rule = vault.proxy_routing();
     let default_proxy = vault.get_proxy(rule.default_proxy.unwrap()).unwrap();
@@ -241,6 +243,7 @@ fn a_host_that_is_new_links_to_what_is_already_here() {
     let expected = BackupCounts {
         hosts: 1,
         autostarts_off: 1,
+        agents_off: 1,
         ..Default::default()
     };
     assert_eq!(counts, expected);
@@ -266,6 +269,7 @@ fn a_host_taken_alone_brings_only_what_it_uses() {
     };
     let (counts, _) = vault.import_backup(&backup, &choice);
     assert_eq!((counts.keys, counts.proxies, counts.jumps_lost), (1, 1, 1));
+    assert_eq!(counts.startups_lost, 1);
     let web = find(&vault, "web");
     assert_eq!((web.jump_host, web.startup_snippet), (None, None));
     assert_eq!(vault.proxy_routing().default_proxy, None);

@@ -28,7 +28,7 @@ pub enum ShellFolder {
 /// Follows one terminal from its start.
 #[derive(Default)]
 pub(crate) struct FolderTracker {
-    scanner: Osc7Scanner,
+    scanner: OscScanner,
     has_osc7: bool,
     /// The first one that was named is the machine the terminal is on.
     home_host: Option<String>,
@@ -40,8 +40,11 @@ impl FolderTracker {
     pub(crate) fn update(&mut self, output: &[u8], title: Option<&str>) -> Option<ShellFolder> {
         let mut has_news = false;
         let mut reports = Vec::new();
-        self.scanner
-            .feed(output, |report| reports.extend(parse_osc7(report)));
+        self.scanner.feed(output, |code, report, _| {
+            if code == OSC_FOLDER {
+                reports.extend(parse_osc7(report));
+            }
+        });
         for (host, folder) in reports {
             self.has_osc7 = true;
             self.note(host, folder);
@@ -75,24 +78,31 @@ enum ScanState {
     #[default]
     Ground,
     Escape,
-    /// `ESC ]`
-    Osc,
-    /// `ESC ] 7`
-    Seven,
+    /// `ESC ]` and the digits read so far.
+    Code(u16),
     Report,
     /// An ESC inside the report, which `\` makes its end.
     ReportEscape,
 }
 
-/// Finds `ESC ] 7 ; … BEL` and `ESC ] 7 ; … ESC \`, cut anywhere between two reads.
+/// The folder of a shell.
+const OSC_FOLDER: u16 = 7;
+/// Prompts and commands, as most shells mark them and as VS Code does.
+pub(crate) const OSC_COMMAND: [u16; 2] = [133, 633];
+
+/// Finds the reports of a shell, `ESC ] 7 ; … BEL` or `ESC ] 7 ; … ESC \`, cut anywhere
+/// between two reads.
 #[derive(Default)]
-struct Osc7Scanner {
+pub(crate) struct OscScanner {
     state: ScanState,
+    code: u16,
     report: Vec<u8>,
 }
 
-impl Osc7Scanner {
-    fn feed(&mut self, mut bytes: &[u8], mut on_report: impl FnMut(&[u8])) {
+impl OscScanner {
+    /// `on_report` gets the code, the text after it, and where in `output` the report ends.
+    pub(crate) fn feed(&mut self, output: &[u8], mut on_report: impl FnMut(u16, &[u8], usize)) {
+        let mut bytes = output;
         loop {
             if matches!(self.state, ScanState::Ground) {
                 // Nearly all output passes here.
@@ -105,21 +115,27 @@ impl Osc7Scanner {
                 return;
             };
             bytes = rest;
-            self.state = self.step(byte, &mut on_report);
+            let is_report_end = matches!(
+                (&self.state, byte),
+                (ScanState::Report, BEL) | (ScanState::ReportEscape, b'\\')
+            );
+            if is_report_end {
+                on_report(self.code, &self.report, output.len() - bytes.len());
+            }
+            self.state = self.step(byte);
         }
     }
 
-    fn step(&mut self, byte: u8, on_report: &mut impl FnMut(&[u8])) -> ScanState {
+    fn step(&mut self, byte: u8) -> ScanState {
         match (&self.state, byte) {
-            (ScanState::Report, BEL) | (ScanState::ReportEscape, b'\\') => {
-                on_report(&self.report);
-                ScanState::Ground
-            }
             (ScanState::Report, ESC) => ScanState::ReportEscape,
             (_, ESC) => ScanState::Escape,
-            (ScanState::Escape | ScanState::ReportEscape, b']') => ScanState::Osc,
-            (ScanState::Osc, b'7') => ScanState::Seven,
-            (ScanState::Seven, b';') => {
+            (ScanState::Escape | ScanState::ReportEscape, b']') => ScanState::Code(0),
+            (ScanState::Code(code), b'0'..=b'9') if *code < 1000 => {
+                ScanState::Code(code * 10 + u16::from(byte - b'0'))
+            }
+            (ScanState::Code(code), b';') if *code == OSC_FOLDER || OSC_COMMAND.contains(code) => {
+                self.code = *code;
                 self.report.clear();
                 ScanState::Report
             }
@@ -209,10 +225,10 @@ mod tests {
     use super::*;
 
     fn reports(chunks: &[&[u8]]) -> Vec<String> {
-        let mut scanner = Osc7Scanner::default();
+        let mut scanner = OscScanner::default();
         let mut found = Vec::new();
         for chunk in chunks {
-            scanner.feed(chunk, |report| {
+            scanner.feed(chunk, |_, report, _| {
                 found.push(String::from_utf8_lossy(report).into_owned())
             });
         }
@@ -267,17 +283,30 @@ mod tests {
     }
 
     #[test]
+    fn command_marks_are_told_apart_and_end_where_the_next_byte_starts() {
+        let stream = b"a\x1b]133;A\x07$ \x1b]633;D;1\x1b\\b\x1b]1337;x\x07\x1b]13;y\x07";
+        let mut found = Vec::new();
+        OscScanner::default().feed(stream, |code, report, end| {
+            found.push((code, report.to_vec(), stream[end]))
+        });
+        assert_eq!(
+            found,
+            [(133, b"A".to_vec(), b'$'), (633, b"D;1".to_vec(), b'b')]
+        );
+    }
+
+    #[test]
     fn an_endless_report_is_dropped_and_the_next_one_is_found() {
-        let mut scanner = Osc7Scanner::default();
+        let mut scanner = OscScanner::default();
         let mut found = 0;
-        scanner.feed(b"\x1b]7;file://web/", |_| found += 1);
+        scanner.feed(b"\x1b]7;file://web/", |_, _, _| found += 1);
         for _ in 0..100 {
-            scanner.feed(&[b'a'; 1000], |_| found += 1);
+            scanner.feed(&[b'a'; 1000], |_, _, _| found += 1);
             assert!(scanner.report.len() <= MAX_REPORT);
         }
-        scanner.feed(b"\x07", |_| found += 1);
+        scanner.feed(b"\x07", |_, _, _| found += 1);
         assert_eq!(found, 0);
-        scanner.feed(b"\x1b]7;file://web/b\x07", |_| found += 1);
+        scanner.feed(b"\x1b]7;file://web/b\x07", |_, _, _| found += 1);
         assert_eq!(found, 1);
     }
 

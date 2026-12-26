@@ -506,6 +506,8 @@ pub enum SftpCmd {
     },
     /// Remove the part file of a stopped transfer that will not go on.
     DiscardPart(TransferCheckpoint),
+    /// See [`SftpHandle::finish_transfers`].
+    FinishTransfers(tokio::sync::oneshot::Sender<()>),
     /// Copy `source_path` on the server behind `source` to `remote` here. This
     /// worker pulls the bytes; see [`SftpHandle::relay`].
     Relay {
@@ -560,6 +562,12 @@ pub enum SftpCmd {
     UploadFile {
         local: std::path::PathBuf,
         remote: String,
+        reply: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+    },
+    /// See [`SftpHandle::write_file`].
+    WriteFile {
+        remote: String,
+        bytes: Vec<u8>,
         reply: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     },
     StatFile {
@@ -820,6 +828,11 @@ impl SshConnection {
         self.event_rx.clone()
     }
 
+    /// The connection has ended, whatever the reason.
+    pub fn is_closed(&self) -> bool {
+        self.cmd_tx.is_closed()
+    }
+
     pub async fn open_sftp(&self) -> Result<(SftpHandle, String), SshError> {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         self.cmd_tx
@@ -968,6 +981,14 @@ impl SftpHandle {
     pub fn discard_part(&self, checkpoint: TransferCheckpoint) {
         checkpoint.remove_local_part();
         let _ = self.cmd_tx.try_send(SftpCmd::DiscardPart(checkpoint));
+    }
+
+    /// The last command before the connection closes, sent after every transfer was canceled.
+    /// Answers once they have ended and what they and `discard_part` remove is gone.
+    pub fn finish_transfers(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let _ = self.cmd_tx.try_send(SftpCmd::FinishTransfers(done_tx));
+        done_rx
     }
 
     fn queue_download(
@@ -1155,6 +1176,22 @@ impl SftpHandle {
             .send(SftpCmd::UploadFile {
                 local,
                 remote,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("sftp channel closed"))?;
+        reply_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("sftp reply dropped"))?
+    }
+
+    /// Replace `remote` in one step, the way [`Self::upload_file`] does. The path is not logged.
+    pub async fn write_file(&self, remote: String, bytes: Vec<u8>) -> anyhow::Result<()> {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        self.cmd_tx
+            .send(SftpCmd::WriteFile {
+                remote,
+                bytes,
                 reply: reply_tx,
             })
             .await
@@ -2118,6 +2155,11 @@ async fn handle_sftp_commands(
             // Here and not in a task, so the next listing no longer shows the file.
             SftpCmd::DiscardPart(checkpoint) => discard_part(&sftp, &checkpoint).await,
 
+            SftpCmd::FinishTransfers(done) => {
+                while transfers.join_next().await.is_some() {}
+                let _ = done.send(());
+            }
+
             SftpCmd::Relay {
                 source,
                 source_path,
@@ -2227,6 +2269,24 @@ async fn handle_sftp_commands(
                         upload(&lanes.sftp, &local, &remote, Some(&lanes.event_tx), None).await;
                     drop(claim);
                     let _ = reply.send(result.map(|_skipped_links| ()));
+                });
+            }
+
+            SftpCmd::WriteFile {
+                remote,
+                bytes,
+                reply,
+            } => {
+                use tracing::instrument::WithSubscriber as _;
+                let claim = lanes.claim(TransferTarget::Remote(remote.clone()));
+                let lanes = lanes.clone();
+                transfers.spawn_local(async move {
+                    claim.wait_for_turn().await;
+                    let result = write_bytes(&lanes.sftp, &remote, &bytes)
+                        .with_subscriber(tracing::subscriber::NoSubscriber::default())
+                        .await;
+                    drop(claim);
+                    let _ = reply.send(result);
                 });
             }
 
@@ -4845,17 +4905,22 @@ async fn send_plan(
     // An upload's part file is removed by a server request, which a dropped
     // future never sends. So after a failure, files in flight are stopped and awaited.
     let mut first_error = None;
+    let mut is_paused = false;
     while let Some(result) = results.next().await {
         let Err(e) = result else { continue };
-        if first_error.is_none() {
-            files_track
-                .has_failed_sibling
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            first_error = Some(e);
+        // A pause stops nobody else: a file that is written in place must be finished.
+        if e.is::<TransferCanceled>() && files_track.is_pausing() {
+            is_paused = true;
+            continue;
         }
+        files_track
+            .has_failed_sibling
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        first_error.get_or_insert(e);
     }
     match first_error {
         Some(e) => Err(e),
+        None if is_paused => Err(anyhow::Error::new(TransferCanceled)),
         None => Ok(plan.skipped_links),
     }
 }
@@ -5098,6 +5163,16 @@ async fn upload_file_streaming(
         .and_then(|meta| SourceStamp::local(&meta));
     let mut source = UploadSource::File(&mut local_file, local);
     upload_from(sftp, &mut source, remote, stamp, reporter, track).await
+}
+
+async fn write_bytes(sftp: &SftpSession, remote: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    let (chunks, source) = async_channel::unbounded();
+    let pieces = bytes.chunks(TRANSFER_CHUNK).map(<[u8]>::to_vec);
+    for piece in pieces.map(RelayChunk::Data).chain([RelayChunk::End]) {
+        let _ = chunks.try_send(piece);
+    }
+    let mut source = UploadSource::Relay(&source);
+    upload_from(sftp, &mut source, remote, None, None, None).await
 }
 
 /// Write everything `source` yields to `remote`, through a part file when

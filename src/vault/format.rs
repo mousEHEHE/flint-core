@@ -91,6 +91,9 @@ pub struct VaultPayload {
     /// Oldest first.
     #[serde(default)]
     pub(crate) trash: Vec<crate::vault::sync::trash::TrashItem>,
+    /// Only for this device, like the trash.
+    #[serde(default)]
+    pub(crate) agent_access: crate::vault::agent_access::AgentAccess,
 }
 
 /// The app settings that follow the user across devices, synced with the personal vault.
@@ -708,6 +711,10 @@ pub struct ServerEntry {
     /// The terminal opens in a tmux session on the host.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_tmux: bool,
+    /// One of the three above was set before. An older build drops this mark together with them,
+    /// which tells its version from one where the user cleared them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub had_extras: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -743,6 +750,7 @@ impl fmt::Debug for ServerEntry {
             .field("color", &self.color)
             .field("totp", &self.totp.as_ref().map(|_| "[redacted]"))
             .field("is_tmux", &self.is_tmux)
+            .field("had_extras", &self.had_extras)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
             .finish_non_exhaustive()
@@ -750,6 +758,30 @@ impl fmt::Debug for ServerEntry {
 }
 
 impl ServerEntry {
+    /// Written by a build that knows `color`, `totp` and `is_tmux`. False also when none of them
+    /// was ever set.
+    pub(crate) fn knows_extras(&self) -> bool {
+        self.had_extras || self.color.is_some() || self.totp.is_some() || self.is_tmux
+    }
+
+    /// Take over what an older build dropped from this version. Returns whether it did.
+    pub(crate) fn restore_extras(&mut self, other: &Self) -> bool {
+        if self.knows_extras() || !other.knows_extras() {
+            return false;
+        }
+        self.color = other.color;
+        self.totp = other.totp.clone();
+        self.is_tmux = other.is_tmux;
+        self.had_extras = true;
+        true
+    }
+
+    /// The secret of one-time codes is one person's: a team never gets it. The marker tells the
+    /// other devices that it is gone on purpose.
+    pub(crate) fn drop_code_secret(&mut self) {
+        self.had_extras |= self.totp.take().is_some();
+    }
+
     /// For a record leaving its team, or a personal copy of one: what the team set that acts
     /// on this computer goes.
     pub fn drop_team_options(&mut self) {

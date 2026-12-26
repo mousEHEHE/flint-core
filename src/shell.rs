@@ -1,14 +1,15 @@
 use async_channel::{Receiver, Sender};
 use russh::Channel;
 use russh::ChannelMsg;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
-use crate::term_emulator::TermEmulator;
+use crate::password_prompt::is_password_prompt;
+use crate::term_emulator::{CommandInfo, TermEmulator};
 use crate::terminal_folder::{FolderTracker, ShellFolder};
 
 /// While the window cannot be seen (minimized, hidden or fully covered), workers keep feeding
@@ -86,7 +87,7 @@ pub enum AppCursorShape {
     Underline,
 }
 
-/// Cursor shape, bell count, title and folder, read beside the snapshots. Kept out of
+/// Cursor shape, bell count, title, folder and password prompt, read beside the snapshots. Kept out of
 /// `TermSnapshot` and `ShellEvent` so front ends that build or match those
 /// need no change.
 #[derive(Default)]
@@ -95,6 +96,8 @@ pub(crate) struct ShellSignals {
     bells: AtomicU64,
     title: Mutex<String>,
     folder: Mutex<ShellFolder>,
+    is_at_password_prompt: AtomicBool,
+    has_command_marks: AtomicBool,
 }
 
 impl ShellSignals {
@@ -108,6 +111,11 @@ impl ShellSignals {
         };
         self.cursor_shape.store(shape, Ordering::Relaxed);
         self.bells.store(emulator.bell_count(), Ordering::Relaxed);
+        let is_asking = is_password_prompt(&emulator.text_before_cursor());
+        self.is_at_password_prompt
+            .store(is_asking, Ordering::Relaxed);
+        self.has_command_marks
+            .store(emulator.has_command_marks(), Ordering::Relaxed);
         let title = emulator.take_title();
         if let Some(folder) = tracker.update(output, title.as_deref()) {
             if let Ok(mut current) = self.folder.lock() {
@@ -158,6 +166,17 @@ impl ShellHandle {
     /// How many times the bell rang. Read it after a snapshot or `HiddenOutput`.
     pub fn bell_count(&self) -> u64 {
         self.signals.bells.load(Ordering::Relaxed)
+    }
+
+    /// Whether the line with the cursor asks for a password, also while the user has scrolled
+    /// away from it. Any program can print such a line.
+    pub fn is_at_password_prompt(&self) -> bool {
+        self.signals.is_at_password_prompt.load(Ordering::Relaxed)
+    }
+
+    /// Whether the shell marks its commands, and no program has the whole screen.
+    pub fn has_command_marks(&self) -> bool {
+        self.signals.has_command_marks.load(Ordering::Relaxed)
     }
 
     /// The title a program set (OSC 0 and 2), safe to show. Read it when `bell_count` is read.
@@ -293,6 +312,27 @@ impl ShellHandle {
         let _ = self.cmd_tx.send(ShellCmd::ScrollTo(target)).await;
     }
 
+    /// Scrolls to the prompt of the next or the previous command.
+    pub async fn jump_to_prompt(&self, forward: bool) {
+        let _ = self.cmd_tx.send(ShellCmd::JumpToPrompt { forward }).await;
+    }
+
+    /// The command a line belongs to, by its prompt or its output.
+    pub async fn command_at(&self, line: i32) -> Option<CommandInfo> {
+        let (reply, rx) = oneshot::channel();
+        let _ = self.cmd_tx.send(ShellCmd::CommandAt { line, reply }).await;
+        rx.await.ok().flatten()
+    }
+
+    pub async fn command_output(&self, id: u64) -> Option<String> {
+        let (reply, rx) = oneshot::channel();
+        let _ = self
+            .cmd_tx
+            .send(ShellCmd::CommandOutput { id, reply })
+            .await;
+        rx.await.ok().flatten()
+    }
+
     /// Wipe the scrollback and the screen. The shell is not told, so follow it
     /// with a Ctrl-L to make it draw its prompt again.
     pub async fn clear_scrollback(&self) {
@@ -338,6 +378,17 @@ pub enum ShellCmd {
     ScrollDelta(i32),
     ScrollToOffset(usize),
     ScrollTo(ScrollTarget),
+    JumpToPrompt {
+        forward: bool,
+    },
+    CommandAt {
+        line: i32,
+        reply: oneshot::Sender<Option<CommandInfo>>,
+    },
+    CommandOutput {
+        id: u64,
+        reply: oneshot::Sender<Option<String>>,
+    },
     ClearScrollback,
 }
 
@@ -397,6 +448,8 @@ pub struct SnapshotCell {
     pub wide_char_spacer: bool,
     /// Combining marks, joiners and variation selectors drawn with `c`. Almost always `None`.
     pub zerowidth: Option<Box<str>>,
+    /// The first character of a prompt whose command failed.
+    pub is_failed_prompt: bool,
 }
 
 impl SnapshotCell {
@@ -424,6 +477,7 @@ impl Default for SnapshotCell {
             wide_char: false,
             wide_char_spacer: false,
             zerowidth: None,
+            is_failed_prompt: false,
         }
     }
 }
@@ -437,8 +491,7 @@ pub enum SnapshotColor {
 /// Where a terminal's bytes go: a shell on a server, or one on this computer.
 pub enum ShellLink {
     Ssh(Channel<russh::client::Msg>),
-    #[cfg(unix)]
-    Local(crate::local_shell::unix::LocalPty),
+    Local(crate::local_shell::LocalPty),
 }
 
 enum LinkEvent {
@@ -454,7 +507,6 @@ impl ShellLink {
     async fn send(&mut self, data: &[u8]) -> Result<(), String> {
         match self {
             Self::Ssh(channel) => channel.data(data).await.map_err(|e| e.to_string()),
-            #[cfg(unix)]
             Self::Local(pty) => pty.send(data).await.map_err(|e| e.to_string()),
         }
     }
@@ -465,7 +517,6 @@ impl ShellLink {
                 .window_change(cols as u32, rows as u32, 0, 0)
                 .await
                 .map_err(|e| e.to_string()),
-            #[cfg(unix)]
             Self::Local(pty) => {
                 pty.resize(rows, cols);
                 Ok(())
@@ -506,10 +557,9 @@ impl ShellLink {
                     Some(_) => {}
                 }
             },
-            #[cfg(unix)]
             Self::Local(pty) => match pty.recv().await {
-                crate::local_shell::unix::PtyEvent::Output(data) => LinkEvent::Output(data),
-                crate::local_shell::unix::PtyEvent::Exited => LinkEvent::Exited,
+                crate::local_shell::PtyEvent::Output(data) => LinkEvent::Output(data),
+                crate::local_shell::PtyEvent::Exited => LinkEvent::Exited,
             },
         }
     }
@@ -567,6 +617,10 @@ pub(crate) async fn run_shell(
     let mut last_hidden_output_at: Option<Instant> = None;
     let snapshot_timer = tokio::time::sleep(Duration::ZERO);
     tokio::pin!(snapshot_timer);
+    let mut hidden_screen: Option<HiddenScreen> = None;
+    let mut is_hidden_look_due = false;
+    let hidden_look_timer = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(hidden_look_timer);
 
     // An empty screen first, so the UI has something to draw at once.
     let _ = event_tx
@@ -604,6 +658,13 @@ pub(crate) async fn run_shell(
                             let _ = event_tx.send(ShellEvent::Error(format!("resize: {e}"))).await;
                             break;
                         }
+                        if !is_shown(&window_visibility, &tab_visibility) {
+                            let hidden = hidden_screen
+                                .get_or_insert_with(|| HiddenScreen::new(ScreenState::of(emulator, &signals)));
+                            hidden.expect_redraw();
+                            is_hidden_look_due = true;
+                            hidden_look_timer.as_mut().reset(hidden.next_look);
+                        }
                         emulator.resize(rows, cols);
                         let _ = event_tx.send(ShellEvent::Snapshot(emulator.snapshot())).await;
                     }
@@ -621,16 +682,20 @@ pub(crate) async fn run_shell(
             }
 
             Ok(()) = window_visibility.changed() => {
-                if is_shown(&window_visibility, &tab_visibility) && is_snapshot_stale {
-                    is_snapshot_stale = false;
-                    let _ = event_tx.send(ShellEvent::Snapshot(emulator.snapshot())).await;
+                if is_shown(&window_visibility, &tab_visibility) {
+                    hidden_screen = None;
+                    if std::mem::take(&mut is_snapshot_stale) {
+                        let _ = event_tx.send(ShellEvent::Snapshot(emulator.snapshot())).await;
+                    }
                 }
             }
 
             Ok(()) = tab_visibility.changed() => {
-                if is_shown(&window_visibility, &tab_visibility) && is_snapshot_stale {
-                    is_snapshot_stale = false;
-                    let _ = event_tx.send(ShellEvent::Snapshot(emulator.snapshot())).await;
+                if is_shown(&window_visibility, &tab_visibility) {
+                    hidden_screen = None;
+                    if std::mem::take(&mut is_snapshot_stale) {
+                        let _ = event_tx.send(ShellEvent::Snapshot(emulator.snapshot())).await;
+                    }
                 }
             }
 
@@ -644,6 +709,17 @@ pub(crate) async fn run_shell(
                 }
             }
 
+            () = &mut hidden_look_timer, if is_hidden_look_due => {
+                is_hidden_look_due = false;
+                let is_hidden = !is_shown(&window_visibility, &tab_visibility);
+                if let (true, Some(hidden)) = (is_hidden, &mut hidden_screen) {
+                    if hidden.has_news(ScreenState::of(emulator, &signals)) {
+                        last_hidden_output_at = Some(Instant::now());
+                        let _ = event_tx.send(ShellEvent::HiddenOutput).await;
+                    }
+                }
+            }
+
             event = async {
                 match first_output.take() {
                     Some(output) => LinkEvent::Output(output),
@@ -652,6 +728,11 @@ pub(crate) async fn run_shell(
             } => {
                 match event {
                     LinkEvent::Output(_) | LinkEvent::SyncExpired => {
+                        if is_shown(&window_visibility, &tab_visibility) {
+                            hidden_screen = None;
+                        } else if hidden_screen.is_none() {
+                            hidden_screen = Some(HiddenScreen::new(ScreenState::of(emulator, &signals)));
+                        }
                         let mut output = Vec::new();
                         match event {
                             LinkEvent::Output(data) => {
@@ -673,7 +754,13 @@ pub(crate) async fn run_shell(
                         }
                         if !is_shown(&window_visibility, &tab_visibility) {
                             is_snapshot_stale = true;
-                            if last_hidden_output_at.is_none_or(|at| at.elapsed() >= HIDDEN_OUTPUT_INTERVAL) {
+                            let on_alternate = hidden_screen.as_ref().filter(|_| emulator.is_alternate_screen());
+                            if let Some(hidden) = on_alternate {
+                                if !is_hidden_look_due {
+                                    is_hidden_look_due = true;
+                                    hidden_look_timer.as_mut().reset(hidden.next_look);
+                                }
+                            } else if last_hidden_output_at.is_none_or(|at| at.elapsed() >= HIDDEN_OUTPUT_INTERVAL) {
                                 last_hidden_output_at = Some(Instant::now());
                                 let _ = event_tx.send(ShellEvent::HiddenOutput).await;
                             }
@@ -742,6 +829,15 @@ fn apply_screen_command(emulator: &mut TermEmulator, cmd: ShellCmd) -> bool {
         ShellCmd::ScrollDelta(lines) => emulator.scroll_delta(lines),
         ShellCmd::ScrollToOffset(offset) => emulator.scroll_to_offset(offset),
         ShellCmd::ScrollTo(target) => emulator.scroll_to(target),
+        ShellCmd::JumpToPrompt { forward } => emulator.jump_to_prompt(forward),
+        ShellCmd::CommandAt { line, reply } => {
+            let _ = reply.send(emulator.command_at(line));
+            return false;
+        }
+        ShellCmd::CommandOutput { id, reply } => {
+            let _ = reply.send(emulator.command_output(id));
+            return false;
+        }
         ShellCmd::ClearScrollback => emulator.clear_scrollback(),
     }
     true
@@ -787,6 +883,60 @@ fn serve_closed_screen(
         if apply_screen_command(&mut emulator, cmd) {
             let _ = event_tx.send_blocking(ShellEvent::Snapshot(emulator.snapshot()));
         }
+    }
+}
+
+/// What can be news on the alternate screen: its text, the bells and the title.
+#[derive(PartialEq)]
+struct ScreenState {
+    text: Option<String>,
+    bells: u64,
+    title: String,
+}
+
+impl ScreenState {
+    fn of(emulator: &TermEmulator, signals: &ShellSignals) -> Self {
+        Self {
+            text: emulator.alternate_screen_text(),
+            bells: emulator.bell_count(),
+            title: signals
+                .title
+                .lock()
+                .map(|title| title.clone())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// A hidden tab as the UI last knew it. A program with the whole screen, as tmux, draws a clock
+/// again and again, so its output alone is no news.
+struct HiddenScreen {
+    known: ScreenState,
+    next_look: Instant,
+    is_redraw_expected: bool,
+}
+
+impl HiddenScreen {
+    fn new(known: ScreenState) -> Self {
+        Self {
+            known,
+            next_look: Instant::now(),
+            is_redraw_expected: false,
+        }
+    }
+
+    /// Programs draw everything again after a resize.
+    fn expect_redraw(&mut self) {
+        self.is_redraw_expected = true;
+        self.next_look = Instant::now() + HIDDEN_OUTPUT_INTERVAL;
+    }
+
+    fn has_news(&mut self, now: ScreenState) -> bool {
+        self.next_look = Instant::now() + HIDDEN_OUTPUT_INTERVAL;
+        let is_redraw = std::mem::take(&mut self.is_redraw_expected);
+        let is_changed = self.known != now;
+        self.known = now;
+        is_changed && !is_redraw
     }
 }
 

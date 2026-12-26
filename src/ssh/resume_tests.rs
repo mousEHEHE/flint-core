@@ -594,15 +594,21 @@ async fn a_worker_that_was_given_up_leaves_the_part_alone() {
     }
 }
 
+/// Too long for a part file next to it, so it is written in place.
+fn in_place_name() -> String {
+    "x".repeat(250)
+}
+
 fn write_tree(root: &Path) -> Vec<(String, Vec<u8>)> {
     std::fs::create_dir_all(root.join("sub/deep")).unwrap();
-    let files: Vec<(String, Vec<u8>)> = (0..40)
+    let mut files: Vec<(String, Vec<u8>)> = (0..40)
         .map(|i| {
             let folder = ["", "sub/", "sub/deep/"][i % 3];
             let len = 300 * 1024 + i * 7919;
             (format!("{folder}{i}.bin"), content(len, i as u64 + 1))
         })
         .collect();
+    files.push((in_place_name(), content(6 * 1024 * 1024, 41)));
     for (name, bytes) in &files {
         std::fs::write(root.join(name), bytes).unwrap();
         set_mtime(&root.join(name), 1_700_000_000);
@@ -627,6 +633,9 @@ async fn a_paused_folder_copies_only_what_is_left() {
         let dir = tempfile::tempdir().unwrap();
         let (from, to) = (dir.path().join("from"), dir.path().join("to"));
         let files = write_tree(&from);
+        let in_place = to.join(in_place_name());
+        std::fs::create_dir(&to).unwrap();
+        std::fs::write(&in_place, "old").unwrap();
         let total: u64 = files.iter().map(|(_, bytes)| bytes.len() as u64).sum();
         let (event_tx, event_rx) = async_channel::unbounded();
         let run = async |checkpoint: &TransferCheckpoint, plan: Plan| {
@@ -653,12 +662,14 @@ async fn a_paused_folder_copies_only_what_is_left() {
 
         let checkpoint = TransferCheckpoint::default();
         let pause = Plan {
-            pause_at: Some((50, checkpoint.clone())),
+            pause_at: Some((20, checkpoint.clone())),
             ..Plan::default()
         };
         let (result, _, _) = run(&checkpoint, pause).await;
         assert!(result.unwrap_err().is::<TransferCanceled>());
         assert!(checkpoint.can_resume());
+        // It was on its way, and half of it would be a broken file.
+        assert!(std::fs::read(&in_place).unwrap() == files.last().unwrap().1);
         let finished: u64 = files
             .iter()
             .filter(|(name, _)| to.join(name).exists())
@@ -768,9 +779,37 @@ async fn a_handle_pauses_resumes_and_cancels() {
                     start(&fixture, pause(&fixture), Default::default()).await;
                 assert_eq!(fixture.parts().len(), 1);
                 handle.discard_part(fixture.checkpoint.clone());
-                while !fixture.parts().is_empty() {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
+                handle.finish_transfers().await.unwrap();
+                assert!(fixture.parts().is_empty());
+            }
+
+            // A folder on its way when the tab closes: nobody holds the handle or reads events.
+            let dir = tempfile::tempdir().unwrap();
+            let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+            write_tree(&from);
+            let Server { sftp, _child, .. } = connect(Plan::default()).await.unwrap();
+            let (cmd_tx, cmd_rx) = async_channel::unbounded();
+            let (event_tx, event_rx) = async_channel::bounded(64);
+            let sftp = std::rc::Rc::into_inner(sftp).unwrap();
+            tokio::task::spawn_local(handle_sftp_commands(sftp, cmd_rx, event_tx));
+            let handle = SftpHandle {
+                cmd_tx,
+                event_rx,
+                connection: async_channel::bounded(1).0.downgrade(),
+            };
+            let (cancel, checkpoint) = (CancelFlag::default(), TransferCheckpoint::default());
+            let to_text = to.to_str().unwrap().to_string();
+            handle.upload_resumable(from, to_text, 5, cancel.clone(), checkpoint.clone());
+            while !to.exists() || parts_in(&to).is_empty() {
+                tokio::time::sleep(Duration::from_micros(200)).await;
+            }
+            cancel.store(true, Ordering::Relaxed);
+            handle.discard_part(checkpoint);
+            let finished = handle.finish_transfers();
+            drop(handle);
+            finished.await.unwrap();
+            for folder in ["", "sub", "sub/deep"] {
+                assert_eq!(parts_in(&to.join(folder)), Vec::<PathBuf>::new());
             }
         })
         .await;

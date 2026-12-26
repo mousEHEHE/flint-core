@@ -206,6 +206,38 @@ async fn a_folder_is_deleted_by_the_root_session_and_by_no_command() {
     assert_eq!(host.commands.load(Ordering::SeqCst), ran);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn written_text_replaces_a_file_and_keeps_its_mode_and_its_link() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if !has_server() {
+        return;
+    }
+    let host = Host::new("open").await;
+    let sftp = host.connection.open_root_sftp(None).await.unwrap();
+    let target = host.dir.path().join("run.sh");
+    let link = host.dir.path().join("link");
+    std::fs::write(&target, b"old").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o750)).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    // Longer than one chunk of a transfer.
+    let text = b"0123456789".repeat(60_000);
+    let path = |path: &Path| path.to_str().unwrap().to_string();
+    sftp.write_file(path(&link), text.clone()).await.unwrap();
+    assert!(link.is_symlink());
+    assert_eq!(std::fs::read(&target).unwrap(), text);
+    let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o750);
+
+    sftp.write_file(path(&target), Vec::new()).await.unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"");
+    let missing = host.dir.path().join("none").join("file");
+    assert!(sftp.write_file(path(&missing), vec![1]).await.is_err());
+    let names = std::fs::read_dir(host.dir.path()).unwrap();
+    let names = names.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    assert!(!names.into_iter().any(|name| name.contains("part")));
+}
+
 async fn events_end(sftp: &SftpHandle) {
     let events = sftp.subscribe();
     let all_read = async { while events.recv().await.is_ok() {} };

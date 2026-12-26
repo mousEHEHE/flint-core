@@ -201,6 +201,8 @@ impl VaultManager {
         }
         match &mut record {
             Record::Entry(entry) => {
+                let live = self.payload.entries.iter().find(|live| live.id == id);
+                entry.had_extras |= live.is_some_and(ServerEntry::knows_extras);
                 entry.id = id;
                 entry.updated_at = updated_at;
                 self.restore_key_of(entry);

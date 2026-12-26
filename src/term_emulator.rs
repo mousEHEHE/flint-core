@@ -18,6 +18,12 @@ use crate::shell::{
     AppCursorShape, GridPoint, GridSelectionRange, MouseModeFlags, ScrollTarget, SelectionSide,
     SelectionType, SnapshotCell, SnapshotColor, TermSnapshot,
 };
+use crate::terminal_folder::{OscScanner, OSC_COMMAND};
+
+mod command_marks;
+
+use command_marks::CommandMarks;
+pub use command_marks::{CommandExit, CommandInfo};
 
 /// Rows of scrollback kept per session, read when a terminal starts.
 static SCROLLBACK_LINES: AtomicUsize = AtomicUsize::new(10_000);
@@ -133,6 +139,7 @@ pub struct TermEmulator {
     /// apart from the others; next/prev continue from it.
     current_match: Option<GridSelectionRange>,
     scrollback_lines: usize,
+    marks: CommandMarks,
 }
 
 struct SimpleDims {
@@ -183,6 +190,7 @@ impl TermEmulator {
             search: String::new(),
             current_match: None,
             scrollback_lines,
+            marks: CommandMarks::default(),
         }
     }
 
@@ -199,10 +207,6 @@ impl TermEmulator {
     /// How many times the bell rang since the terminal started.
     pub fn bell_count(&self) -> u64 {
         self.replies.bells.load(Ordering::Relaxed)
-    }
-
-    pub fn advance(&mut self, bytes: &[u8]) {
-        self.process(|processor, term| processor.advance(term, bytes));
     }
 
     /// When to call [`Self::end_sync`]: an app began a synchronized update (`CSI ?2026h`),
@@ -291,6 +295,55 @@ impl TermEmulator {
         self.current_match = None;
     }
 
+    /// The line up to the cursor, from the row it began on when it is wrapped.
+    pub(crate) fn text_before_cursor(&self) -> String {
+        const MAX_WRAPPED_ROWS: i32 = 8;
+        let grid = self.term.grid();
+        let (cursor, last_column) = (&grid.cursor, grid.last_column());
+        let mut first = cursor.point.line;
+        while first > Line(0)
+            && cursor.point.line - first < MAX_WRAPPED_ROWS
+            && grid[Line(first.0 - 1)][last_column]
+                .flags
+                .contains(Flags::WRAPLINE)
+        {
+            first -= 1i32;
+        }
+        let mut text = String::new();
+        for line in first.0..=cursor.point.line.0 {
+            // A cursor that waits to wrap stands on the last character, not after it.
+            let is_whole = line < cursor.point.line.0 || cursor.input_needs_wrap;
+            let columns = match is_whole {
+                true => grid.columns(),
+                false => cursor.point.column.0,
+            };
+            let row = &grid[Line(line)];
+            text.extend(
+                (0..columns)
+                    .map(|column| &row[Column(column)])
+                    .filter(|cell| !cell.flags.contains(Flags::WIDE_CHAR_SPACER))
+                    .map(|cell| cell.c),
+            );
+        }
+        text
+    }
+
+    pub(crate) fn is_alternate_screen(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    /// The text of the alternate screen without its first and last row, where a status line
+    /// with a clock stands. `None` on the normal screen.
+    pub(crate) fn alternate_screen_text(&self) -> Option<String> {
+        if !self.is_alternate_screen() {
+            return None;
+        }
+        let grid = self.term.grid();
+        let last = self.term.screen_lines() as i32 - 1;
+        let rows = (1..last).flat_map(|line| &grid[Line(line)]);
+        Some(rows.map(|cell| cell.c).collect())
+    }
+
     pub fn snapshot(&self) -> TermSnapshot {
         let content = self.term.renderable_content();
         let display_offset = content.display_offset;
@@ -334,6 +387,9 @@ impl TermEmulator {
             if indexed.cell.flags.contains(Flags::WRAPLINE) {
                 is_row_wrapped[viewport_row as usize] = true;
             }
+        }
+        for (line, column) in self.failed_prompts() {
+            cells[(line - first_visible) as usize][column].is_failed_prompt = true;
         }
 
         TermSnapshot {
@@ -752,6 +808,7 @@ fn to_snapshot_cell(cell: &alacritty_terminal::term::cell::Cell) -> SnapshotCell
             // A cell with a hyperlink has the list too, but empty.
             .filter(|marks| !marks.is_empty())
             .map(|marks| marks.iter().take(MAX_ZEROWIDTH).collect()),
+        is_failed_prompt: false,
     }
 }
 
@@ -963,6 +1020,31 @@ mod tests {
         emulator.advance(b"\x1b]52;p;aWdub3Jl\x07\x1b]52;c;aGVsbG8=\x07");
         assert_eq!(emulator.take_copied().as_deref(), Some("hello"));
         assert!(emulator.take_copied().is_none());
+    }
+
+    #[test]
+    fn the_line_before_the_cursor_is_read_across_wraps_and_while_scrolled_back() {
+        let mut emulator = TermEmulator::new(4, 20);
+        emulator.advance(b"$ sudo ls\r\n[sudo] password for administrator: ");
+        let line = "[sudo] password for administrator: ";
+        assert_eq!(emulator.text_before_cursor(), line);
+        emulator.resize(4, 16);
+        assert_eq!(emulator.text_before_cursor(), line);
+
+        emulator.advance(b"\r\n\n\n\nPassword: ");
+        emulator.scroll_delta(3);
+        assert_eq!(emulator.text_before_cursor(), "Password: ");
+
+        // Exactly as wide as the terminal.
+        let mut emulator = TermEmulator::new(4, 9);
+        emulator.advance(b"Password:");
+        assert_eq!(emulator.text_before_cursor(), "Password:");
+        // The cursor is on the first column: nothing before it.
+        emulator.advance(b"\r");
+        assert_eq!(emulator.text_before_cursor(), "");
+        // A wide character takes two cells.
+        emulator.advance("\r\n密码：".as_bytes());
+        assert_eq!(emulator.text_before_cursor(), "密码：");
     }
 
     #[test]
