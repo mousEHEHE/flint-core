@@ -496,9 +496,11 @@ mod tests {
     #[test]
     fn windows_gets_the_newest_powershell_and_cmd_as_the_last_way_out() {
         let old = "/win/System32/WindowsPowerShell/v1.0/powershell.exe";
-        let store = "/apps/pwsh.exe";
+        // Windows takes a path for a full one only with its drive.
+        let apps = if cfg!(windows) { "C:/apps" } else { "/apps" };
+        let store = &format!("{apps}/pwsh.exe");
         let new = "/files/PowerShell/7/pwsh.exe";
-        let path = ["/bin", "/apps"];
+        let path = ["/bin", apps];
         assert_eq!(chosen(&path, &[old, new, store]), PathBuf::from(store));
         assert_eq!(chosen(&path, &[old, new]), PathBuf::from(new));
         assert_eq!(chosen(&path, &[old]), PathBuf::from(old));
