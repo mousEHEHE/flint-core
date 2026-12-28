@@ -7,6 +7,7 @@ pub mod app;
 pub mod certificate;
 pub mod connection;
 pub mod forward;
+pub mod highlight;
 pub mod local_shell;
 pub mod local_time;
 mod password_prompt;

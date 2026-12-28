@@ -549,10 +549,7 @@ impl TermEmulator {
         self.pattern = None;
         self.current_match = None;
         if is_regex {
-            let pattern = RegexBuilder::new(&query)
-                .case_insensitive(!has_uppercase_literal(&query))
-                .build()
-                .map_err(|_| BadPattern)?;
+            let pattern = pattern_builder(&query).build().map_err(|_| BadPattern)?;
             self.pattern = Some(pattern);
         }
         self.search = query;
@@ -829,6 +826,12 @@ fn chars_match(a: char, b: char, is_case_sensitive: bool) -> bool {
     a.to_lowercase().eq(b.to_lowercase())
 }
 
+pub(crate) fn pattern_builder(pattern: &str) -> RegexBuilder {
+    let mut builder = RegexBuilder::new(pattern);
+    builder.case_insensitive(!has_uppercase_literal(pattern));
+    builder
+}
+
 /// Smart case of a pattern: the letters of an escape (`\S`, `\p{Lu}`, `\x4A`) do not count.
 fn has_uppercase_literal(pattern: &str) -> bool {
     let mut chars = pattern.chars();
@@ -900,6 +903,7 @@ fn to_snapshot_cell(cell: &alacritty_terminal::term::cell::Cell) -> SnapshotCell
         inverse: cell.flags.contains(Flags::INVERSE),
         wide_char: cell.flags.contains(Flags::WIDE_CHAR),
         wide_char_spacer: cell.flags.contains(Flags::WIDE_CHAR_SPACER),
+        is_leading_spacer: cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER),
         zerowidth: cell
             .zerowidth()
             // A cell with a hyperlink has the list too, but empty.

@@ -466,6 +466,8 @@ pub struct SnapshotCell {
     pub inverse: bool,
     pub wide_char: bool,
     pub wide_char_spacer: bool,
+    /// The blank that ends a row when its next wide character did not fit.
+    pub is_leading_spacer: bool,
     /// Combining marks, joiners and variation selectors drawn with `c`. Almost always `None`.
     pub zerowidth: Option<Box<str>>,
     /// The first character of a prompt whose command failed.
@@ -496,6 +498,7 @@ impl Default for SnapshotCell {
             inverse: false,
             wide_char: false,
             wide_char_spacer: false,
+            is_leading_spacer: false,
             zerowidth: None,
             is_failed_prompt: false,
         }
