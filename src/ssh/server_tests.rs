@@ -2,7 +2,7 @@
 //! nobody asked for.
 
 use russh::server::{self, Auth, ChannelOpenHandle, Msg, Session, VerifiedPublicKey};
-use russh::{Channel, MethodKind, MethodSet};
+use russh::{Channel, ChannelId, MethodKind, MethodSet};
 
 use super::*;
 use crate::certificate::tests::{signed, FOREVER};
@@ -127,6 +127,7 @@ async fn sign_in(
             expected_host_key: None,
             totp: None,
             forward_agent: false,
+            forward_x11: None,
             is_legacy: false,
             text_encoding: None,
         },
@@ -215,6 +216,7 @@ async fn sign_in_to_old(
             expected_host_key: None,
             totp: None,
             forward_agent: false,
+            forward_x11: None,
             is_legacy,
             text_encoding: None,
         },
@@ -364,6 +366,7 @@ async fn code_sign_in(
             expected_host_key: None,
             totp: Some(TotpSecret::parse(secret).unwrap()),
             forward_agent: false,
+            forward_x11: None,
             is_legacy: false,
             text_encoding: None,
         },
@@ -626,6 +629,7 @@ async fn sign_in_with_certificate(
             expected_host_key: None,
             totp: None,
             forward_agent: false,
+            forward_x11: None,
             is_legacy: false,
             text_encoding: None,
         },
@@ -718,6 +722,7 @@ fn a_new_certificate_reaches_every_hop_with_its_key() {
         expected_host_key: None,
         totp: None,
         forward_agent: false,
+        forward_x11: None,
         is_legacy: false,
         text_encoding: None,
     };
@@ -741,4 +746,347 @@ fn a_new_certificate_reaches_every_hop_with_its_key() {
     });
     let certificates: Vec<_> = certificates.collect();
     assert_eq!(certificates, [Some("new"), None, None, Some("new")]);
+}
+
+/// Gives a shell and tells what it was asked for, with a handle to open X11 channels.
+struct X11Host {
+    allows_x11: bool,
+    asked: async_channel::Sender<(String, server::Handle)>,
+}
+
+impl X11Host {
+    fn answer(&self, what: String, is_agreed: bool, channel: ChannelId, session: &mut Session) {
+        let _ = self.asked.try_send((what, session.handle()));
+        let _ = match is_agreed {
+            true => session.channel_success(channel),
+            false => session.channel_failure(channel),
+        };
+    }
+}
+
+impl server::Handler for X11Host {
+    type Error = russh::Error;
+
+    async fn auth_publickey(
+        &mut self,
+        _: &str,
+        _: VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        Ok(Auth::Accept)
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn pty_request(
+        &mut self,
+        channel: ChannelId,
+        _: &str,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: &[(russh::Pty, u32)],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.answer("pty".into(), true, channel, session);
+        Ok(())
+    }
+
+    async fn x11_request(
+        &mut self,
+        channel: ChannelId,
+        is_single: bool,
+        protocol: &str,
+        cookie: &str,
+        screen: u32,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let what = format!("x11 {is_single} {protocol} {screen} {cookie}");
+        self.answer(what, self.allows_x11, channel, session);
+        Ok(())
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.answer("shell".into(), true, channel, session);
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        _: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.answer("exec".into(), true, channel, session);
+        let _ = session.data(channel, &b"flint-tmux:created\n"[..]);
+        Ok(())
+    }
+}
+
+/// An X server on this computer, as `DISPLAY` names it, and its Xauthority file.
+struct FakeXServer {
+    listener: tokio::net::TcpListener,
+    dir: tempfile::TempDir,
+}
+
+const REAL_COOKIE: [u8; 16] = *b"the real cookie!";
+
+impl FakeXServer {
+    async fn new() -> Self {
+        Self {
+            listener: tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            dir: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    fn display(&self, has_cookie: bool) -> LocalDisplay {
+        use crate::x11_forward::tests::authority_entry;
+        let number = (self.listener.local_addr().unwrap().port() - 6000).to_string();
+        let path = self.dir.path().join("Xauthority");
+        if has_cookie {
+            let entry = authority_entry(256, b"mac", &number, X11_COOKIE, &REAL_COOKIE);
+            std::fs::write(&path, entry).unwrap();
+        }
+        LocalDisplay::new(Some(&format!("127.0.0.1:{number}.3")), Some(path))
+    }
+}
+
+const X11_COOKIE: &str = "MIT-MAGIC-COOKIE-1";
+
+/// The first packet of an X program.
+fn x11_setup(order: u8, cookie: &[u8]) -> Vec<u8> {
+    let number = |number: u16| match order {
+        b'B' => number.to_be_bytes(),
+        _ => number.to_le_bytes(),
+    };
+    let mut setup = vec![order, 0];
+    for value in [11, 0, X11_COOKIE.len() as u16, cookie.len() as u16, 0] {
+        setup.extend(number(value));
+    }
+    setup.extend(X11_COOKIE.as_bytes());
+    setup.extend([0, 0]);
+    setup.extend(cookie);
+    setup
+}
+
+/// Signs in to an [`X11Host`]. Returns what it is asked for from now on.
+async fn sign_in_to_x11_host(
+    allows_x11: bool,
+    forward_x11: Option<LocalDisplay>,
+) -> (
+    SshConnection,
+    async_channel::Receiver<(String, server::Handle)>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (asked, asked_rx) = async_channel::unbounded();
+    let mut config = server::Config::default();
+    config.keys = vec![ed25519_key()];
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let host = X11Host { allows_x11, asked };
+        let session = server::run_stream(Arc::new(config), stream, host).await;
+        let _ = session.unwrap().await;
+    });
+    let connection = SshConnection::spawn(SshRoute {
+        jumps: Vec::new(),
+        target: SshHop {
+            entry_id: "test".into(),
+            label: String::new(),
+            host: "127.0.0.1".into(),
+            port,
+            username: "test".into(),
+            credential: some_key(),
+            expected_host_key: None,
+            totp: None,
+            forward_agent: false,
+            forward_x11,
+            is_legacy: false,
+            text_encoding: None,
+        },
+        proxy: None,
+    });
+    follow(&connection, no_answer).await.0.unwrap();
+    (connection, asked_rx)
+}
+
+/// What the server was asked for, `last` included.
+async fn asked_until(
+    last: &str,
+    asked: &async_channel::Receiver<(String, server::Handle)>,
+) -> (Vec<String>, server::Handle) {
+    let mut texts = Vec::new();
+    loop {
+        let (text, handle) = soon(asked.recv()).await.unwrap();
+        texts.push(text);
+        if texts.last().is_some_and(|text| text == last) {
+            return (texts, handle);
+        }
+    }
+}
+
+/// The cookie the server got, from what it was asked for.
+fn given_cookie(asked: &str) -> Vec<u8> {
+    let hex = asked.rsplit(' ').next().unwrap();
+    let bytes = (0..hex.len()).step_by(2);
+    bytes
+        .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+        .collect()
+}
+
+async fn soon<T>(what: impl std::future::Future<Output = T>) -> T {
+    let limit = Duration::from_secs(10);
+    tokio::time::timeout(limit, what).await.expect("in time")
+}
+
+async fn next_x11_failure(connection: &SshConnection) -> String {
+    let events = connection.subscribe_events();
+    loop {
+        if let SshConnectionEvent::X11Failed { reason } = soon(events.recv()).await.unwrap() {
+            return reason;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_on_the_server_reaches_the_x_server_with_the_real_cookie() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let x_server = FakeXServer::new().await;
+    let (connection, asked) = sign_in_to_x11_host(true, Some(x_server.display(true))).await;
+    let _exec = connection.open_exec("true".into()).await.unwrap();
+    let _shell = connection.open_shell(24, 80, None).await.unwrap();
+    let (texts, handle) = asked_until("shell", &asked).await;
+    // Once, for the shell and not for the command.
+    let kinds: Vec<_> = texts.iter().map(|t| t.split(' ').next().unwrap()).collect();
+    assert_eq!(kinds, ["exec", "pty", "x11", "shell"]);
+    assert!(texts[2].starts_with("x11 false MIT-MAGIC-COOKIE-1 3 "));
+    let fake = given_cookie(&texts[2]);
+    assert_eq!(fake.len(), 16);
+    assert_ne!(fake, REAL_COOKIE);
+
+    for order in *b"lB" {
+        let channel = soon(handle.channel_open_x11("127.0.0.1", 1)).await.unwrap();
+        let mut program = channel.into_stream();
+        // In two pieces, and with the first request right behind.
+        let setup = [&x11_setup(order, &fake)[..], b"request"].concat();
+        program.write_all(&setup[..5]).await.unwrap();
+        program.flush().await.unwrap();
+        program.write_all(&setup[5..]).await.unwrap();
+        let (mut x_server, _) = soon(x_server.listener.accept()).await.unwrap();
+        let expected = [&x11_setup(order, &REAL_COOKIE)[..], b"request"].concat();
+        let mut got = vec![0; expected.len()];
+        soon(x_server.read_exact(&mut got)).await.unwrap();
+        assert_eq!(got, expected);
+        x_server.write_all(b"answer").await.unwrap();
+        let mut answer = [0; 6];
+        soon(program.read_exact(&mut answer)).await.unwrap();
+        assert_eq!(&answer, b"answer");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_without_the_right_cookie_never_reaches_the_x_server() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let x_server = FakeXServer::new().await;
+    let (connection, asked) = sign_in_to_x11_host(true, Some(x_server.display(true))).await;
+    let _shell = connection.open_shell(24, 80, None).await.unwrap();
+    let (texts, handle) = asked_until("shell", &asked).await;
+    let fake = given_cookie(texts.iter().find(|text| text.starts_with("x11")).unwrap());
+    let mut almost = fake.clone();
+    almost[15] ^= 1;
+    let mut other_protocol = x11_setup(b'l', &fake);
+    other_protocol[12] = b'X';
+    let mut too_long = x11_setup(b'l', &fake);
+    too_long[6..10].fill(0xff);
+    for setup in [
+        x11_setup(b'l', &almost),
+        x11_setup(b'B', &REAL_COOKIE),
+        x11_setup(b'l', b""),
+        x11_setup(b'x', &fake),
+        other_protocol,
+        too_long,
+    ] {
+        let channel = soon(handle.channel_open_x11("127.0.0.1", 1)).await.unwrap();
+        let mut program = channel.into_stream();
+        program.write_all(&setup).await.unwrap();
+        let mut answer = Vec::new();
+        let _ = soon(program.read_to_end(&mut answer)).await;
+        assert!(answer.is_empty());
+    }
+    let reached = tokio::time::timeout(Duration::from_millis(100), x_server.listener.accept());
+    assert!(reached.await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_x_server_without_a_saved_cookie_is_reached_without_one() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let x_server = FakeXServer::new().await;
+    let (connection, asked) = sign_in_to_x11_host(true, Some(x_server.display(false))).await;
+    // The tmux path asks for it as well.
+    let (_shell, start) = (connection
+        .open_tmux_shell(24, 80, "flint".into(), None)
+        .await)
+        .unwrap();
+    assert_eq!(start, TmuxStart::Created);
+    let (texts, handle) = asked_until("exec", &asked).await;
+    let kinds: Vec<_> = texts.iter().map(|t| t.split(' ').next().unwrap()).collect();
+    assert_eq!(kinds, ["pty", "x11", "exec"]);
+
+    let channel = handle.channel_open_x11("127.0.0.1", 1);
+    let mut program = soon(channel).await.unwrap().into_stream();
+    let setup = x11_setup(b'l', &given_cookie(&texts[1]));
+    program.write_all(&setup).await.unwrap();
+    let (mut x_server, _) = soon(x_server.listener.accept()).await.unwrap();
+    let mut got = [0; 12];
+    soon(x_server.read_exact(&mut got)).await.unwrap();
+    assert_eq!(got, *b"l\0\x0b\0\0\0\0\0\0\0\0\0");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_x_server_is_told() {
+    use tokio::io::AsyncWriteExt as _;
+    let x_server = FakeXServer::new().await;
+    let display = x_server.display(true);
+    drop(x_server);
+    let (connection, asked) = sign_in_to_x11_host(true, Some(display)).await;
+    let _shell = connection.open_shell(24, 80, None).await.unwrap();
+    let (texts, handle) = asked_until("shell", &asked).await;
+    let fake = given_cookie(texts.iter().find(|text| text.starts_with("x11")).unwrap());
+    let channel = handle.channel_open_x11("127.0.0.1", 1);
+    let mut program = soon(channel).await.unwrap().into_stream();
+    program.write_all(&x11_setup(b'l', &fake)).await.unwrap();
+    let reason = next_x11_failure(&connection).await;
+    assert!(reason.contains("no X server answers"), "{reason}");
+    assert!(reason.contains(crate::x11_forward::X_SERVER.unwrap_or("an X server")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_refuses_x11_still_gives_a_shell_and_is_told() {
+    let x_server = FakeXServer::new().await;
+    let (connection, _) = sign_in_to_x11_host(false, Some(x_server.display(true))).await;
+    assert!(connection.open_shell(24, 80, None).await.is_ok());
+    let reason = next_x11_failure(&connection).await;
+    assert!(reason.contains("X11Forwarding yes"), "{reason}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_without_x11_is_neither_asked_nor_let_in() {
+    let (connection, asked) = sign_in_to_x11_host(true, None).await;
+    let _shell = connection.open_shell(24, 80, None).await.unwrap();
+    let (texts, handle) = asked_until("shell", &asked).await;
+    assert_eq!(texts, ["pty", "shell"]);
+    let opened = soon(handle.channel_open_x11("127.0.0.1", 1)).await;
+    assert!(opened.is_err());
 }

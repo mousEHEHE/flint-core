@@ -25,7 +25,7 @@ const ITEM_FORMAT: u8 = 1;
 /// Raise it when a record gets a new field, and name the field in `as_format` and the record's
 /// `restore_extras`: every device then reads its vaults again for what it had dropped.
 /// 1 brought `color`, `totp` and `is_tmux`, 2 brought `is_legacy`,
-/// `text_encoding` and a key's `certificate`.
+/// `text_encoding`, `forward_x11` and a key's `certificate`.
 const RECORD_FORMAT: u32 = 2;
 const ITEM_KEY_PURPOSE: &str = "flint items v1";
 const AUTH_KEY_PURPOSE: &str = "flint auth v1";
@@ -318,6 +318,7 @@ impl Record {
                 if format < 2 {
                     entry.is_legacy = false;
                     entry.text_encoding = None;
+                    entry.forward_x11 = false;
                     entry.had_legacy = false;
                 }
                 if format < 1 {
@@ -2070,6 +2071,7 @@ mod tests {
             text_encoding: None,
             had_legacy: false,
             forward_agent: false,
+            forward_x11: false,
             id: Uuid::new_v4(),
             label: label.into(),
             host: format!("{label}.example.com"),
@@ -2309,7 +2311,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut vault = synced_vault(&dir, "first.bin");
         let (team, general) = (Uuid::new_v4(), Uuid::new_v4());
-        let shared = team_host_with_local_options();
+        let shared = ServerEntry {
+            forward_x11: true,
+            ..team_host_with_local_options()
+        };
         vault.add_entry(shared.clone()).unwrap();
         join_team(&mut vault, team, &[(general, None)]);
         vault.share_entry(shared.id, general).unwrap();
@@ -2319,7 +2324,11 @@ mod tests {
         let copy = vault.get_entry(vault.current_id(shared.id)).unwrap();
         assert!(!vault.is_team_record(copy.id));
         assert_eq!(copy.proxy_command, None);
-        assert!(!copy.forward_agent);
+        assert!(!copy.forward_agent && !copy.forward_x11);
+        // A version from before the loss does not bring it back.
+        let mut merged = copy.clone();
+        assert!(!merged.restore_extras(&shared));
+        assert!(!merged.forward_x11);
         assert!(!copy.forwards[0].auto_start);
     }
 
@@ -2375,26 +2384,37 @@ mod tests {
     }
 
     #[test]
-    fn a_team_host_never_forwards_the_agent() {
+    fn a_team_host_never_forwards_the_agent_or_x11() {
         let dir = tempfile::tempdir().unwrap();
         let mut vault = synced_vault(&dir, "first.bin");
         let (team, general) = (Uuid::new_v4(), Uuid::new_v4());
         let (mut own, mut shared) = (host("own"), host("shared"));
-        own.forward_agent = true;
-        shared.forward_agent = true;
+        for entry in [&mut own, &mut shared] {
+            entry.forward_agent = true;
+            entry.forward_x11 = true;
+        }
         vault.add_entry(own.clone()).unwrap();
         vault.add_entry(shared.clone()).unwrap();
         join_team(&mut vault, team, &[(general, None)]);
         vault.share_entry(shared.id, general).unwrap();
 
         let forwards = |entry: &ServerEntry| {
-            crate::route::route_for(&vault, entry, crate::ssh::AuthCredential::Agent)
-                .unwrap()
-                .target
-                .forward_agent
+            let route =
+                crate::route::route_for(&vault, entry, crate::ssh::AuthCredential::Agent).unwrap();
+            (
+                route.target.forward_agent,
+                route.target.forward_x11.is_some(),
+            )
         };
-        assert!(forwards(&own));
-        assert!(!forwards(&shared));
+        assert_eq!(forwards(&own), (true, true));
+        assert_eq!(forwards(&shared), (false, false));
+        // A jump host never gets it.
+        let mut behind = host("behind");
+        behind.jump_host = Some(own.id);
+        vault.add_entry(behind.clone()).unwrap();
+        let route =
+            crate::route::route_for(&vault, &behind, crate::ssh::AuthCredential::Agent).unwrap();
+        assert!(route.jumps[0].forward_x11.is_none() && route.target.forward_x11.is_none());
     }
 
     #[test]

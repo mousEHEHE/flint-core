@@ -21,6 +21,7 @@ use crate::text_encoding::TextEncoding;
 use crate::tmux::TmuxStart;
 use crate::totp::{prompt_kind, PromptKind, TotpSecret};
 use crate::transfer_resume::{PartRecord, SourceStamp, TargetStamp, TransferCheckpoint};
+use crate::x11_forward::{LocalDisplay, X11Forward};
 
 mod shell_files;
 
@@ -249,6 +250,8 @@ pub struct SshHop {
     pub totp: Option<TotpSecret>,
     /// Only the target's counts: a bastion never gets the agent.
     pub forward_agent: bool,
+    /// Where windows of programs on this machine open. Only the target's counts, as above.
+    pub forward_x11: Option<LocalDisplay>,
     /// Offer this machine the old algorithms too.
     pub is_legacy: bool,
     /// Only the target's counts. `None` is UTF-8.
@@ -445,6 +448,10 @@ pub enum SshConnectionEvent {
     ForwardChanged {
         id: String,
         state: ForwardState,
+    },
+    /// Programs on the host cannot open windows here.
+    X11Failed {
+        reason: String,
     },
 }
 
@@ -863,6 +870,9 @@ impl SshConnection {
                 .expect("tokio runtime");
             let local = tokio::task::LocalSet::new();
             local.block_on(&rt, run_connection(route, cmd_rx, self_tx, event_tx));
+            // An open channel spawns a task when it is dropped, which panics outside the runtime.
+            let _inside = rt.enter();
+            drop(local);
         });
 
         Self { cmd_tx, event_rx }
@@ -1480,6 +1490,7 @@ async fn run_connection(
         }
     };
     let forward_agent = route.target.forward_agent;
+    let display = route.target.forward_x11.clone();
     let encoding = route.target.text_encoding;
     // Credentials must not outlive authentication.
     drop(route);
@@ -1507,6 +1518,9 @@ async fn run_connection(
         }
     });
 
+    let x11 = display.map(|display| X11Forward::new(display, forward_event_tx.clone()));
+    let x11 = x11.map(std::rc::Rc::new);
+
     let mut forwards: HashMap<String, RunningForward> = HashMap::new();
 
     tokio::pin!(disc_rx);
@@ -1525,19 +1539,21 @@ async fn run_connection(
                         });
                     }
                     SshCmd::OpenShellChannel { rows, cols, log, reply } => {
-                        let handle = handle.clone();
+                        let (handle, x11) = (handle.clone(), x11.clone());
                         tokio::task::spawn_local(async move {
-                            let shell =
-                                open_shell_channel(&handle, rows, cols, forward_agent, log, encoding)
-                                    .await;
+                            let shell = open_shell_channel(
+                                &handle, rows, cols, forward_agent, x11.as_deref(), log, encoding,
+                            )
+                            .await;
                             let _ = reply.send(shell);
                         });
                     }
                     SshCmd::OpenTmuxShell { rows, cols, session, log, reply } => {
-                        let handle = handle.clone();
+                        let (handle, x11) = (handle.clone(), x11.clone());
                         tokio::task::spawn_local(async move {
                             let shell = open_tmux_channel(
-                                &handle, rows, cols, forward_agent, &session, log, encoding,
+                                &handle, rows, cols, forward_agent, x11.as_deref(), &session, log,
+                                encoding,
                             )
                             .await;
                             let _ = reply.send(shell);
@@ -1570,7 +1586,7 @@ async fn run_connection(
             msg = forward_rx.recv() => {
                 if let Ok(msg) = msg {
                     handle_forward_msg(
-                        &handle, msg, &mut forwards, &forward_tx, &forward_event_tx,
+                        &handle, msg, &mut forwards, x11.as_ref(), &forward_tx, &forward_event_tx,
                     )
                     .await;
                 }
@@ -1763,6 +1779,7 @@ async fn handle_forward_msg(
     handle: &std::rc::Rc<client::Handle<ClientHandler>>,
     msg: ForwardMsg,
     forwards: &mut HashMap<String, RunningForward>,
+    x11: Option<&std::rc::Rc<X11Forward>>,
     forward_tx: &async_channel::Sender<ForwardMsg>,
     event_tx: &async_channel::Sender<SshConnectionEvent>,
 ) {
@@ -1831,6 +1848,12 @@ async fn handle_forward_msg(
         }
         ForwardMsg::Agent { channel, reply } => {
             tokio::task::spawn_local(crate::agent_forward::join_to_agent(channel, reply));
+        }
+        ForwardMsg::X11 { channel, reply } => {
+            // Dropping `reply` is the refusal.
+            if let Some(x11) = x11.cloned() {
+                tokio::task::spawn_local(async move { x11.join(channel, reply).await });
+            }
         }
         ForwardMsg::ListenerFailed { forward_id, reason } => {
             if forwards.remove(&forward_id).is_some() {
@@ -2061,10 +2084,11 @@ async fn open_shell_channel(
     rows: u16,
     cols: u16,
     forward_agent: bool,
+    x11: Option<&X11Forward>,
     log: Option<SessionLog>,
     encoding: Option<TextEncoding>,
 ) -> Result<ShellHandle, SshError> {
-    let channel = open_pty_channel(handle, rows, cols, forward_agent, encoding).await?;
+    let channel = open_pty_channel(handle, rows, cols, forward_agent, x11, encoding).await?;
     channel
         .request_shell(true)
         .await
@@ -2081,11 +2105,12 @@ async fn open_tmux_channel(
     rows: u16,
     cols: u16,
     forward_agent: bool,
+    x11: Option<&X11Forward>,
     session: &str,
     log: Option<SessionLog>,
     encoding: Option<TextEncoding>,
 ) -> Result<(ShellHandle, TmuxStart), SshError> {
-    let mut channel = open_pty_channel(handle, rows, cols, forward_agent, None).await?;
+    let mut channel = open_pty_channel(handle, rows, cols, forward_agent, x11, None).await?;
     let reason = match crate::tmux::start(&mut channel, session).await {
         Ok((start, output)) => {
             tracing::info!(rows, cols, session, ?start, "shell opened in tmux");
@@ -2100,7 +2125,7 @@ async fn open_tmux_channel(
     let closing = async { while channel.wait().await.is_some() {} };
     let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, closing).await;
 
-    let channel = open_pty_channel(handle, rows, cols, forward_agent, encoding).await?;
+    let channel = open_pty_channel(handle, rows, cols, forward_agent, x11, encoding).await?;
     channel
         .request_shell(true)
         .await
@@ -2115,9 +2140,10 @@ async fn open_pty_channel(
     rows: u16,
     cols: u16,
     forward_agent: bool,
+    x11: Option<&X11Forward>,
     encoding: Option<TextEncoding>,
 ) -> Result<Channel<client::Msg>, SshError> {
-    let channel = handle
+    let mut channel = handle
         .channel_open_session()
         .await
         .map_err(|e| SshError::ShellOpen(e.to_string()))?;
@@ -2142,6 +2168,10 @@ async fn open_pty_channel(
         )
         .await
         .map_err(|e| SshError::ShellOpen(e.to_string()))?;
+
+    if let Some(x11) = x11 {
+        x11.request(&mut channel).await;
+    }
 
     Ok(channel)
 }
@@ -3166,6 +3196,7 @@ where
         port: hop.port,
         event_tx: event_tx.clone(),
         is_agent_forwarded: hop.forward_agent && forward_tx.is_some(),
+        is_x11_forwarded: hop.forward_x11.is_some() && forward_tx.is_some(),
         forward_tx,
         prompt_pending: prompt_pending.clone(),
     };
@@ -5837,6 +5868,8 @@ struct ClientHandler {
     forward_tx: Option<async_channel::Sender<ForwardMsg>>,
     /// The user turned agent forwarding on for this host, and this is the target.
     is_agent_forwarded: bool,
+    /// The same for X11.
+    is_x11_forwarded: bool,
     /// Set while a prompt waits on the user; pauses [`with_handshake_timeout`].
     prompt_pending: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -6044,6 +6077,26 @@ impl client::Handler for ClientHandler {
             }
             None => {
                 tracing::warn!(host = %self.host, "an agent channel we did not ask for, refused")
+            }
+        }
+        Ok(())
+    }
+
+    /// Refused like an agent channel. What it says is checked in [`X11Forward::join`].
+    async fn server_channel_open_x11(
+        &mut self,
+        channel: Channel<client::Msg>,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        match self.forward_tx.as_ref().filter(|_| self.is_x11_forwarded) {
+            Some(tx) => {
+                let _ = tx.try_send(ForwardMsg::X11 { channel, reply });
+            }
+            None => {
+                tracing::warn!(host = %self.host, "an X11 channel we did not ask for, refused")
             }
         }
         Ok(())

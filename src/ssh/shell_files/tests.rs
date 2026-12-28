@@ -95,6 +95,7 @@ impl Host {
                 expected_host_key: Some(fingerprint),
                 totp: None,
                 forward_agent: false,
+                forward_x11: None,
                 is_legacy: false,
                 text_encoding: None,
             },
@@ -122,6 +123,7 @@ impl Host {
             event_tx: async_channel::unbounded().0,
             forward_tx: None,
             is_agent_forwarded: false,
+            is_x11_forwarded: false,
             prompt_pending: Arc::default(),
         };
         let config = Arc::new(client_config(false));

@@ -1746,6 +1746,7 @@ mod tests {
             text_encoding: None,
             had_legacy: false,
             forward_agent: false,
+            forward_x11: false,
             id: Uuid::new_v4(),
             label: "Prod web server".into(),
             host: "prod.example.com".into(),

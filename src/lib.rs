@@ -30,3 +30,4 @@ pub mod tmux;
 pub mod totp;
 pub mod transfer_resume;
 pub mod vault;
+pub mod x11_forward;

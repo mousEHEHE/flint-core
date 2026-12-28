@@ -446,6 +446,7 @@ pub(crate) mod tests {
                 expected_host_key: None,
                 totp: None,
                 forward_agent: false,
+                forward_x11: None,
                 is_legacy: false,
                 text_encoding: None,
             },

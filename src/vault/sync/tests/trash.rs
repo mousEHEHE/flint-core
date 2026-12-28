@@ -127,6 +127,7 @@ fn a_restored_version_without_the_new_fields_takes_them_away_everywhere() {
         color: Some(3),
         is_legacy: true,
         text_encoding: Some("KOI8-R".into()),
+        forward_x11: true,
         updated_at: 9,
         ..first.get_entry(web.id).unwrap()
     };
@@ -142,7 +143,7 @@ fn a_restored_version_without_the_new_fields_takes_them_away_everywhere() {
     for vault in [&first, &second] {
         let web = vault.get_entry(web.id).unwrap();
         assert_eq!((web.color, web.is_legacy), (None, false));
-        assert_eq!(web.text_encoding, None);
+        assert_eq!((web.text_encoding, web.forward_x11), (None, false));
         assert!(!vault.has_unsynced_changes());
     }
 }

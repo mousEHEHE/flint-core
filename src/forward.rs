@@ -54,6 +54,11 @@ pub(crate) enum ForwardMsg {
         channel: Channel<client::Msg>,
         reply: client::ChannelOpenHandle,
     },
+    /// A program on the server wants a window, see [`crate::x11_forward`].
+    X11 {
+        channel: Channel<client::Msg>,
+        reply: client::ChannelOpenHandle,
+    },
 }
 
 /// Owned by `ssh::run_connection`.

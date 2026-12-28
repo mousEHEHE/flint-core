@@ -113,6 +113,7 @@ fn a_host_without_the_old_server_option_keeps_the_hash_0_3_1_gave_it() {
     let old_server = Record::Entry(ServerEntry {
         is_legacy: true,
         text_encoding: Some("KOI8-R".into()),
+        forward_x11: true,
         had_legacy: true,
         ..entry
     });
@@ -675,7 +676,7 @@ fn a_code_secret_already_in_a_team_host_is_not_sent() {
 const ENCODING: &str = "KOI9-X";
 
 /// Two devices with a personal and a team host, both coloured and marked as old servers with a
-/// text encoding. The second device runs 0.3.1.
+/// text encoding and X11. The second device runs 0.3.1.
 fn old_servers_and_0_3_1(dir: &tempfile::TempDir) -> (VaultManager, VaultManager, FakeServers) {
     let mut first = synced_vault(dir, "first.bin");
     let mut old = second_device(dir, &first);
@@ -688,6 +689,7 @@ fn old_servers_and_0_3_1(dir: &tempfile::TempDir) -> (VaultManager, VaultManager
             color: Some(3),
             is_legacy: true,
             text_encoding: Some(ENCODING.into()),
+            forward_x11: true,
             ..host(label)
         };
         first.add_entry(entry).unwrap();
@@ -702,9 +704,10 @@ fn old_servers_and_0_3_1(dir: &tempfile::TempDir) -> (VaultManager, VaultManager
 fn old_server_options(vault: &VaultManager) -> [(Option<u8>, bool); 2] {
     [WEB, SHARED].map(|n| {
         let entry = vault.get_entry(id(n)).unwrap();
-        // The two are lost and come back together.
+        // The three are lost and come back together.
         let encoding = entry.is_legacy.then_some(ENCODING);
         assert_eq!(entry.text_encoding.as_deref(), encoding);
+        assert_eq!(entry.forward_x11, entry.is_legacy);
         (entry.color, entry.is_legacy)
     })
 }
@@ -732,6 +735,7 @@ fn an_edit_by_0_3_1_leaves_a_host_an_old_server() {
         let cleared = ServerEntry {
             is_legacy: false,
             text_encoding: None,
+            forward_x11: false,
             // As the forms send it.
             had_legacy: false,
             updated_at: 21,
@@ -768,6 +772,22 @@ fn a_text_encoding_alone_survives_an_edit_by_0_3_1_and_can_be_cleared() {
     cleared.mark_cleared_since(&encoded);
     assert!(!cleared.restore_extras(&encoded));
     assert_eq!(cleared.text_encoding, None);
+}
+
+#[test]
+fn x11_alone_survives_an_edit_by_0_3_1_and_can_be_turned_off() {
+    let forwarded = ServerEntry {
+        forward_x11: true,
+        ..host("web")
+    };
+    let mut by_old_build = host("web");
+    assert!(by_old_build.restore_extras(&forwarded));
+    assert!(by_old_build.forward_x11);
+
+    let mut turned_off = host("web");
+    turned_off.mark_cleared_since(&forwarded);
+    assert!(!turned_off.restore_extras(&forwarded));
+    assert!(!turned_off.forward_x11);
 }
 
 /// The device of 0.3.1 gets this build.

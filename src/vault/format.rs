@@ -766,8 +766,12 @@ pub struct ServerEntry {
     /// is a name this build does not know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_encoding: Option<String>,
-    /// `had_extras` for `is_legacy` and `text_encoding`, which 0.3.0 and 0.3.1 drop while they
-    /// keep the other three.
+    /// `ssh -Y`: programs on the host may open windows on this computer. Off by default and
+    /// never for a team host: they see the other X11 windows and what is typed in them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forward_x11: bool,
+    /// `had_extras` for `is_legacy`, `text_encoding` and `forward_x11`, which 0.3.0 and 0.3.1
+    /// drop while they keep the other three.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub had_legacy: bool,
     pub created_at: i64,
@@ -808,6 +812,7 @@ impl fmt::Debug for ServerEntry {
             .field("had_extras", &self.had_extras)
             .field("is_legacy", &self.is_legacy)
             .field("text_encoding", &self.text_encoding)
+            .field("forward_x11", &self.forward_x11)
             .field("had_legacy", &self.had_legacy)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
@@ -822,9 +827,9 @@ impl ServerEntry {
         self.had_extras || self.color.is_some() || self.totp.is_some() || self.is_tmux
     }
 
-    /// The same for `is_legacy` and `text_encoding`.
+    /// The same for `is_legacy`, `text_encoding` and `forward_x11`.
     fn knows_legacy(&self) -> bool {
-        self.had_legacy || self.is_legacy || self.text_encoding.is_some()
+        self.had_legacy || self.is_legacy || self.text_encoding.is_some() || self.forward_x11
     }
 
     /// Take over what an older build dropped from this version. Returns whether it did.
@@ -840,6 +845,7 @@ impl ServerEntry {
         if has_lost_legacy {
             self.is_legacy = other.is_legacy;
             self.text_encoding = other.text_encoding.clone();
+            self.forward_x11 = other.forward_x11;
             self.had_legacy = true;
         }
         has_lost_extras || has_lost_legacy
@@ -863,6 +869,8 @@ impl ServerEntry {
         self.proxy_command = None;
         self.totp = None;
         self.forward_agent = false;
+        // Marked, or a sync would take it for lost and bring it back.
+        self.had_legacy |= std::mem::take(&mut self.forward_x11);
         for forward in &mut self.forwards {
             forward.auto_start = false;
         }

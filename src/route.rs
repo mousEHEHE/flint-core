@@ -8,6 +8,7 @@ use crate::ssh::{self, AuthCredential, KeyIssue, SshHop, SshRoute};
 use crate::text_encoding::find_encoding;
 use crate::totp::TotpSecret;
 use crate::vault::{AuthMethod, ProxyKind, ServerEntry, VaultManager};
+use crate::x11_forward::LocalDisplay;
 
 /// Why the host's own credential needs the user before connecting.
 pub enum CredentialIssue {
@@ -81,6 +82,9 @@ pub fn route_for(
     // Whoever controls a team host could turn this on and use every member's
     // agent, so a team host never gets it.
     target.forward_agent = entry.forward_agent && !vault.is_team_record(entry.id);
+    // The same for the windows here and what is typed in them.
+    let has_x11 = entry.forward_x11 && !vault.is_team_record(entry.id);
+    target.forward_x11 = has_x11.then(LocalDisplay::from_env);
     Ok(SshRoute {
         jumps,
         target,
@@ -170,6 +174,7 @@ fn hop(vault: &VaultManager, entry: &ServerEntry, credential: AuthCredential) ->
         expected_host_key: entry.host_key_fingerprint.clone(),
         totp: code_secret(vault, entry),
         forward_agent: entry.forward_agent,
+        forward_x11: None,
         is_legacy: entry.is_legacy,
         text_encoding: find_encoding(entry.text_encoding.as_deref()),
     }

@@ -335,6 +335,7 @@ mod tests {
             text_encoding: None,
             had_legacy: false,
             forward_agent: false,
+            forward_x11: false,
             id: uuid::Uuid::new_v4(),
             label: label.into(),
             host: format!("{label}.example.com"),
