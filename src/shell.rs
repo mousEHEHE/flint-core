@@ -9,6 +9,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
 use crate::password_prompt::is_password_prompt;
+use crate::session_log::SessionLog;
 use crate::term_emulator::{BadPattern, CommandInfo, TermEmulator};
 use crate::terminal_folder::{FolderTracker, ShellFolder};
 
@@ -601,6 +602,7 @@ pub async fn handle_shell_commands(
         tab_visibility,
         Arc::default(),
         Vec::new(),
+        None,
     )
     .await
 }
@@ -614,7 +616,11 @@ pub(crate) async fn run_shell(
     mut tab_visibility: watch::Receiver<bool>,
     signals: Arc<ShellSignals>,
     first_output: Vec<u8>,
+    log: Option<SessionLog>,
 ) {
+    if let Some(log) = &log {
+        log.resize(initial_cols).await;
+    }
     let mut first_output = Some(first_output).filter(|output| !output.is_empty());
     let mut screen = Screen {
         emulator: None,
@@ -685,6 +691,9 @@ pub(crate) async fn run_shell(
                             hidden_look_timer.as_mut().reset(hidden.next_look);
                         }
                         emulator.resize(rows, cols);
+                        if let Some(log) = &log {
+                            log.resize(cols).await;
+                        }
                         let _ = event_tx.send(ShellEvent::Snapshot(emulator.snapshot())).await;
                     }
                     Ok(cmd) => {
@@ -761,6 +770,9 @@ pub(crate) async fn run_shell(
                             _ => emulator.end_sync(),
                         }
                         signals.store_from(emulator, &mut folder_tracker, &output);
+                        if let Some(log) = &log {
+                            log.output(output).await;
+                        }
                         let replies = emulator.take_replies();
                         if !replies.is_empty() {
                             if let Err(e) = link.send(replies.as_slice()).await {

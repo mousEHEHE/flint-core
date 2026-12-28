@@ -51,6 +51,9 @@ pub enum VaultError {
     #[error("invalid SSH key: {0}")]
     InvalidKey(String),
 
+    #[error(transparent)]
+    Certificate(#[from] crate::certificate::CertificateError),
+
     #[error("'{0}' would be reached through itself")]
     JumpCycle(String),
 

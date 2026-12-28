@@ -2,6 +2,7 @@ use russh::client;
 use russh::client::AuthResult;
 use russh::keys;
 use russh::keys::agent::AgentIdentity;
+use russh::keys::ssh_key::Certificate;
 use russh::keys::{HashAlg, PublicKey};
 use russh::{Channel, ChannelMsg, MethodKind};
 use russh_sftp::client::SftpSession;
@@ -10,8 +11,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
+use crate::certificate::{user_certificate, CertificateSummary, Validity};
 use crate::connection::{is_loopback_bind, ForwardKind, ForwardSpec, ResolvedProxy};
 use crate::forward::{ForwardMsg, RunningForward};
+use crate::local_time::date_and_minute;
+use crate::session_log::SessionLog;
 use crate::shell::{run_shell, ShellHandle};
 use crate::tmux::TmuxStart;
 use crate::totp::{prompt_kind, PromptKind, TotpSecret};
@@ -214,6 +218,8 @@ pub enum AuthCredential {
     PrivateKey {
         pem: Zeroizing<String>,
         passphrase: Option<Zeroizing<String>>,
+        /// The line of its `*-cert.pub` file, offered before the key alone.
+        certificate: Option<String>,
     },
     /// Authenticate with whatever keys the SSH agent holds: the chosen one, else the system's
     /// (OpenSSH agent service on Windows, `SSH_AUTH_SOCK` elsewhere).
@@ -280,6 +286,20 @@ impl SshRoute {
             .iter_mut()
             .chain(std::iter::once(&mut self.target))
     }
+
+    /// Another certificate for the key `pem`, for the next connect over this route.
+    pub fn set_certificate(&mut self, pem: &str, new: Option<&str>) {
+        for hop in self.hops_mut() {
+            match &mut hop.credential {
+                AuthCredential::PrivateKey {
+                    pem: own,
+                    certificate,
+                    ..
+                } if own.as_str() == pem => *certificate = new.map(str::to_string),
+                _ => {}
+            }
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -288,6 +308,11 @@ pub enum AuthError {
     WrongPassword,
     #[error("the server rejected this key for user '{0}'")]
     KeyRejected(String),
+    /// The user, and the local date and time.
+    #[error("the server rejected this key for user '{0}'. Its certificate expired on {1}")]
+    CertificateExpired(String, String),
+    #[error("the server rejected this key for user '{0}'. Its certificate is valid only from {1}")]
+    CertificateNotYetValid(String, String),
     #[error("incorrect passphrase for the private key")]
     WrongPassphrase,
     #[error("invalid private key format: {0}")]
@@ -340,6 +365,7 @@ pub enum SshCmd {
     OpenShellChannel {
         rows: u16,
         cols: u16,
+        log: Option<SessionLog>,
         reply: tokio::sync::oneshot::Sender<Result<ShellHandle, SshError>>,
     },
     /// See [`SshConnection::open_tmux_shell`].
@@ -347,6 +373,7 @@ pub enum SshCmd {
         rows: u16,
         cols: u16,
         session: String,
+        log: Option<SessionLog>,
         reply: tokio::sync::oneshot::Sender<Result<(ShellHandle, TmuxStart), SshError>>,
     },
     OpenExec {
@@ -844,12 +871,19 @@ impl SshConnection {
         reply_rx.await.map_err(|_| SshError::ConnectionClosed)?
     }
 
-    pub async fn open_shell(&self, rows: u16, cols: u16) -> Result<ShellHandle, SshError> {
+    /// `log` records the shell from its first byte.
+    pub async fn open_shell(
+        &self,
+        rows: u16,
+        cols: u16,
+        log: Option<SessionLog>,
+    ) -> Result<ShellHandle, SshError> {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         self.cmd_tx
             .send(SshCmd::OpenShellChannel {
                 rows,
                 cols,
+                log,
                 reply: reply_tx,
             })
             .await
@@ -864,6 +898,7 @@ impl SshConnection {
         rows: u16,
         cols: u16,
         session: String,
+        log: Option<SessionLog>,
     ) -> Result<(ShellHandle, TmuxStart), SshError> {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         self.cmd_tx
@@ -871,6 +906,7 @@ impl SshConnection {
                 rows,
                 cols,
                 session,
+                log,
                 reply: reply_tx,
             })
             .await
@@ -1472,18 +1508,20 @@ async fn run_connection(
                             let _ = reply.send(open_sftp_channel(&handle, self_tx).await);
                         });
                     }
-                    SshCmd::OpenShellChannel { rows, cols, reply } => {
-                        let handle = handle.clone();
-                        tokio::task::spawn_local(async move {
-                            let shell = open_shell_channel(&handle, rows, cols, forward_agent).await;
-                            let _ = reply.send(shell);
-                        });
-                    }
-                    SshCmd::OpenTmuxShell { rows, cols, session, reply } => {
+                    SshCmd::OpenShellChannel { rows, cols, log, reply } => {
                         let handle = handle.clone();
                         tokio::task::spawn_local(async move {
                             let shell =
-                                open_tmux_channel(&handle, rows, cols, forward_agent, &session).await;
+                                open_shell_channel(&handle, rows, cols, forward_agent, log).await;
+                            let _ = reply.send(shell);
+                        });
+                    }
+                    SshCmd::OpenTmuxShell { rows, cols, session, log, reply } => {
+                        let handle = handle.clone();
+                        tokio::task::spawn_local(async move {
+                            let shell =
+                                open_tmux_channel(&handle, rows, cols, forward_agent, &session, log)
+                                    .await;
                             let _ = reply.send(shell);
                         });
                     }
@@ -1947,6 +1985,7 @@ async fn open_shell_channel(
     rows: u16,
     cols: u16,
     forward_agent: bool,
+    log: Option<SessionLog>,
 ) -> Result<ShellHandle, SshError> {
     let channel = open_pty_channel(handle, rows, cols, forward_agent).await?;
     channel
@@ -1954,7 +1993,7 @@ async fn open_shell_channel(
         .await
         .map_err(|e| SshError::ShellOpen(e.to_string()))?;
     tracing::info!(rows, cols, "shell channel opened");
-    Ok(start_shell_worker(channel, rows, cols, Vec::new()))
+    Ok(start_shell_worker(channel, rows, cols, Vec::new(), log))
 }
 
 /// A shell in a tmux session, or a normal one when the host does not start tmux.
@@ -1964,12 +2003,13 @@ async fn open_tmux_channel(
     cols: u16,
     forward_agent: bool,
     session: &str,
+    log: Option<SessionLog>,
 ) -> Result<(ShellHandle, TmuxStart), SshError> {
     let mut channel = open_pty_channel(handle, rows, cols, forward_agent).await?;
     let reason = match crate::tmux::start(&mut channel, session).await {
         Ok((start, output)) => {
             tracing::info!(rows, cols, session, ?start, "shell opened in tmux");
-            return Ok((start_shell_worker(channel, rows, cols, output), start));
+            return Ok((start_shell_worker(channel, rows, cols, output, log), start));
         }
         Err(reason) => reason,
     };
@@ -1985,7 +2025,7 @@ async fn open_tmux_channel(
         .await
         .map_err(|e| SshError::ShellOpen(e.to_string()))?;
     let note = format!("\x1b[2m{reason}\x1b[0m\r\n").into_bytes();
-    let shell = start_shell_worker(channel, rows, cols, note);
+    let shell = start_shell_worker(channel, rows, cols, note, log);
     Ok((shell, TmuxStart::PlainShell))
 }
 
@@ -2030,6 +2070,7 @@ fn start_shell_worker(
     rows: u16,
     cols: u16,
     output: Vec<u8>,
+    log: Option<SessionLog>,
 ) -> ShellHandle {
     let (cmd_tx, cmd_rx) = async_channel::bounded(64);
     let (event_tx, event_rx) = async_channel::bounded(64);
@@ -2045,6 +2086,7 @@ fn start_shell_worker(
         visible_rx,
         signals.clone(),
         output,
+        log,
     ));
 
     ShellHandle::new(cmd_tx, event_rx, visible_tx, signals)
@@ -3279,7 +3321,11 @@ async fn authenticate(
             }
             Refusal::new(AuthError::WrongPassword, &answer)
         }
-        AuthCredential::PrivateKey { pem, passphrase } => {
+        AuthCredential::PrivateKey {
+            pem,
+            passphrase,
+            certificate,
+        } => {
             let had_passphrase = passphrase.as_ref().map(|p| !p.is_empty()).unwrap_or(false);
             let pass_str = passphrase
                 .as_ref()
@@ -3289,13 +3335,20 @@ async fn authenticate(
             let key = keys::decode_secret_key(pem.as_str(), pass_str)
                 .map_err(|e| classify_key_error(e, had_passphrase))?;
 
-            let answer = key_auth(session, username, Arc::new(key))
+            // It may have come by sync or from a backup: a broken one must not stop the key.
+            let certificate = certificate.as_deref().and_then(|text| {
+                user_certificate(text, key.public_key().key_data())
+                    .inspect_err(|e| tracing::warn!(host = %hop.host, %e, "ignoring a certificate"))
+                    .ok()
+            });
+
+            let answer = key_auth(session, username, Arc::new(key), certificate.as_ref())
                 .await
                 .map_err(|e| AuthError::SshProtocol(e.to_string()))?;
             if answer.success() {
                 return Ok(());
             }
-            Refusal::new(AuthError::KeyRejected(username.to_string()), &answer)
+            Refusal::new(key_rejected(username, certificate.as_ref()), &answer)
         }
         AuthCredential::Agent => match agent_auth(session, username).await {
             Ok(()) => return Ok(()),
@@ -3331,20 +3384,44 @@ fn takes_more_keys(answer: &AuthResult) -> bool {
         if remaining_methods.contains(&MethodKind::PublicKey))
 }
 
+/// Why neither the key nor its certificate signed in.
+fn key_rejected(username: &str, certificate: Option<&Certificate>) -> AuthError {
+    let username = username.to_string();
+    let now = crate::vault::unix_now() as i64;
+    match certificate.map(|c| CertificateSummary::new(c).validity_at(now)) {
+        Some(Validity::Expired(at)) => AuthError::CertificateExpired(username, date_and_minute(at)),
+        Some(Validity::NotYet(at)) => {
+            AuthError::CertificateNotYetValid(username, date_and_minute(at))
+        }
+        Some(Validity::Valid) | None => AuthError::KeyRejected(username),
+    }
+}
+
+/// The certificate first, as OpenSSH does, then the key alone.
 async fn key_auth(
     session: &mut client::Handle<ClientHandler>,
     username: &str,
     key: Arc<keys::PrivateKey>,
+    certificate: Option<&Certificate>,
 ) -> Result<AuthResult, russh::Error> {
-    let mut hashes = match key.algorithm() {
+    let hashes = match key.algorithm() {
         keys::Algorithm::Rsa { .. } => rsa_hashes(session).await?,
         _ => vec![None],
-    }
-    .into_iter();
-    let mut hash = hashes.next().flatten();
+    };
+    let with_certificate = certificate.map(|_| hashes.iter().map(|hash| (certificate, *hash)));
+    let alone = hashes.iter().map(|hash| (None, *hash));
+    let mut tries = with_certificate.into_iter().flatten().chain(alone);
+    let (mut certificate, mut hash) = tries.next().unwrap_or_default();
     loop {
         let signer = keys::PrivateKeyWithHashAlg::new(key.clone(), hash);
-        let answer = session.authenticate_publickey(username, signer).await?;
+        let answer = match certificate.cloned() {
+            Some(certificate) => {
+                session
+                    .authenticate_openssh_cert(username, signer, certificate)
+                    .await?
+            }
+            None => session.authenticate_publickey(username, signer).await?,
+        };
         // Half of the sign-in done: this key was right, whatever comes next.
         let is_refused = matches!(
             answer,
@@ -3353,8 +3430,8 @@ async fn key_auth(
                 ..
             }
         );
-        match hashes.next() {
-            Some(next) if is_refused && takes_more_keys(&answer) => hash = next,
+        match tries.next() {
+            Some(next) if is_refused && takes_more_keys(&answer) => (certificate, hash) = next,
             _ => return Ok(answer),
         }
     }

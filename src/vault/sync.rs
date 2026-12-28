@@ -22,9 +22,9 @@ use trash::TrashReason;
 pub const MAX_ITEM_BYTES: usize = 64 * 1024;
 
 const ITEM_FORMAT: u8 = 1;
-/// Raise it when a record gets a new field, and name the field in `as_format` and
-/// `ServerEntry::restore_extras`: every device then reads its vaults again for what it had dropped.
-/// 1 brought `color`, `totp` and `is_tmux`, 2 brought `is_legacy`.
+/// Raise it when a record gets a new field, and name the field in `as_format` and the record's
+/// `restore_extras`: every device then reads its vaults again for what it had dropped.
+/// 1 brought `color`, `totp` and `is_tmux`, 2 brought `is_legacy` and a key's `certificate`.
 const RECORD_FORMAT: u32 = 2;
 const ITEM_KEY_PURPOSE: &str = "flint items v1";
 const AUTH_KEY_PURPOSE: &str = "flint auth v1";
@@ -312,18 +312,24 @@ impl Record {
     /// This record as a build of an older `format` kept it.
     fn as_format(&self, format: u32) -> Record {
         let mut record = self.clone();
-        let Record::Entry(entry) = &mut record else {
-            return record;
-        };
-        if format < 2 {
-            entry.is_legacy = false;
-            entry.had_legacy = false;
-        }
-        if format < 1 {
-            entry.color = None;
-            entry.totp = None;
-            entry.is_tmux = false;
-            entry.had_extras = false;
+        match &mut record {
+            Record::Entry(entry) => {
+                if format < 2 {
+                    entry.is_legacy = false;
+                    entry.had_legacy = false;
+                }
+                if format < 1 {
+                    entry.color = None;
+                    entry.totp = None;
+                    entry.is_tmux = false;
+                    entry.had_extras = false;
+                }
+            }
+            Record::Key(key) if format < 2 => {
+                key.certificate = None;
+                key.had_certificate = false;
+            }
+            _ => {}
         }
         record
     }
@@ -332,6 +338,7 @@ impl Record {
     fn restore_extras(&mut self, other: Option<&Record>) -> bool {
         match (self, other) {
             (Record::Entry(entry), Some(Record::Entry(other))) => entry.restore_extras(other),
+            (Record::Key(key), Some(Record::Key(other))) => key.restore_extras(other),
             _ => false,
         }
     }
@@ -1799,6 +1806,7 @@ impl VaultManager {
             state.shared.get(&other.id) == Some(&vault_id)
                 && other.pem == key.pem
                 && other.passphrase == key.passphrase
+                && other.certificate == key.certificate
         };
         let twin = self.payload.keys.iter().find(is_twin).map(|other| other.id);
         if twin.is_none() && home.is_none() && !is_used_elsewhere {
@@ -2011,6 +2019,7 @@ impl VaultManager {
 #[cfg(test)]
 mod tests {
     mod agent_access;
+    mod certificate;
     mod trash;
     mod upgrade;
 
@@ -2230,6 +2239,8 @@ mod tests {
             pem: format!("pem of {name}"),
             passphrase: None,
             public_key: String::new(),
+            certificate: None,
+            had_certificate: false,
             updated_at: 0,
         }
     }
@@ -3719,6 +3730,8 @@ JVQYXRijgS2+lOHD3S41AAAAAAECAwQF
             pem: "pem".into(),
             passphrase: None,
             public_key: String::new(),
+            certificate: None,
+            had_certificate: false,
             updated_at: 0,
         });
         let with_key = ServerEntry {
@@ -3756,6 +3769,8 @@ JVQYXRijgS2+lOHD3S41AAAAAAECAwQF
             pem: "pem".into(),
             passphrase: None,
             public_key: String::new(),
+            certificate: None,
+            had_certificate: false,
             updated_at: 0,
         });
         let with_key = |label| ServerEntry {

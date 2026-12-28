@@ -4,15 +4,18 @@
 pub mod account;
 mod agent_forward;
 pub mod app;
+pub mod certificate;
 pub mod connection;
 pub mod forward;
 pub mod local_shell;
+pub mod local_time;
 mod password_prompt;
 pub mod ppk;
 pub mod proxy_command;
 pub mod remote_command;
 pub mod root_sftp;
 pub mod route;
+pub mod session_log;
 pub mod shell;
 pub mod shell_setup;
 pub mod snippet_variables;

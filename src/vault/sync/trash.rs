@@ -210,6 +210,9 @@ impl VaultManager {
                 self.clear_lost_links(entry);
             }
             Record::Key(key) => {
+                if let Some(live) = self.payload.keys.iter().find(|live| live.id == id) {
+                    key.mark_cleared_since(live);
+                }
                 key.id = id;
                 key.updated_at = updated_at;
             }

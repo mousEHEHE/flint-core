@@ -76,6 +76,7 @@ fn open_with_shell(
                     visible_rx,
                     worker_signals,
                     Vec::new(),
+                    None,
                 )
                 .await;
             });

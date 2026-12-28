@@ -1,7 +1,11 @@
+use russh::keys::{ssh_key::Certificate, PublicKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use uuid::Uuid;
+
+use super::VaultError;
+use crate::certificate::{user_certificate, CertificateSummary};
 
 pub const VAULT_VERSION: u32 = 3;
 
@@ -434,11 +438,51 @@ pub struct SshKey {
     /// trusted. Empty in keys saved before it was stored, until the next unlock.
     #[serde(default)]
     pub public_key: String,
+    // Left out while unset, like the later fields of `ServerEntry`.
+    /// The line of an OpenSSH `*-cert.pub` file. A synced one is not trusted: see
+    /// [`Self::read_certificate`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<String>,
+    /// `ServerEntry::had_extras` for `certificate`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub had_certificate: bool,
     #[serde(default)]
     pub updated_at: i64,
 }
 
 impl SshKey {
+    /// `text` as a certificate that lets this key sign in.
+    pub(crate) fn read_certificate(&self, text: &str) -> Result<Certificate, VaultError> {
+        let public_key = PublicKey::from_openssh(&self.public_line())
+            .map_err(|e| VaultError::InvalidKey(e.to_string()))?;
+        Ok(user_certificate(text, public_key.key_data())?)
+    }
+
+    /// `None` without a certificate, an error for one that sign-in ignores.
+    pub fn certificate_summary(&self) -> Option<Result<CertificateSummary, VaultError>> {
+        let read = self.read_certificate(self.certificate.as_deref()?);
+        Some(read.map(|certificate| CertificateSummary::new(&certificate)))
+    }
+
+    fn knows_certificate(&self) -> bool {
+        self.had_certificate || self.certificate.is_some()
+    }
+
+    /// See [`ServerEntry::restore_extras`].
+    pub(crate) fn restore_extras(&mut self, other: &Self) -> bool {
+        let has_lost_certificate = !self.knows_certificate() && other.knows_certificate();
+        if has_lost_certificate {
+            self.certificate = other.certificate.clone();
+            self.had_certificate = true;
+        }
+        has_lost_certificate
+    }
+
+    /// See [`ServerEntry::mark_cleared_since`].
+    pub(crate) fn mark_cleared_since(&mut self, previous: &Self) {
+        self.had_certificate |= previous.knows_certificate();
+    }
+
     /// `public_key` for a place outside flint. The stored one names an RSA key after a
     /// signature, which is no key type, and must stay so: old builds derive the same text.
     pub fn public_line(&self) -> String {

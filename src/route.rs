@@ -13,10 +13,11 @@ pub enum CredentialIssue {
     /// The host names a key the vault no longer has.
     KeyMissing,
     /// The key is encrypted and its saved passphrase is missing or wrong. Ask for it, check the
-    /// answer with `ssh::check_key_passphrase`, then connect with `pem` and the answer.
+    /// answer with `ssh::check_key_passphrase`, then connect with the fields here and the answer.
     Passphrase {
         key_name: String,
         pem: Zeroizing<String>,
+        certificate: Option<String>,
         issue: KeyIssue,
     },
 }
@@ -40,12 +41,14 @@ pub fn target_credential(
         return Err(CredentialIssue::Passphrase {
             key_name: key.name.clone(),
             pem,
+            certificate: key.certificate.clone(),
             issue,
         });
     }
     Ok(AuthCredential::PrivateKey {
         pem,
         passphrase: key.passphrase.clone().map(Zeroizing::new),
+        certificate: key.certificate.clone(),
     })
 }
 

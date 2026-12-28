@@ -435,7 +435,7 @@ mod session_tests {
             return;
         };
         let open = |connection: SshConnection, number| async move {
-            let opened = connection.open_tmux_shell(24, 80, session_name(number));
+            let opened = connection.open_tmux_shell(24, 80, session_name(number), None);
             opened.await.unwrap()
         };
         let first = connect(&home, Exec::Run("sh")).await;
@@ -492,7 +492,7 @@ mod session_tests {
             };
             let connection = connect(&home, Exec::Run(shell)).await;
             let (terminal, start) = connection
-                .open_tmux_shell(24, 80, session_name(1))
+                .open_tmux_shell(24, 80, session_name(1), None)
                 .await
                 .unwrap();
             assert_eq!(start, TmuxStart::Created, "{shell}");
@@ -507,7 +507,7 @@ mod session_tests {
             return;
         };
         let connection = connect(&home, Exec::Run("sh")).await;
-        let opened = connection.open_tmux_shell(24, 80, session_name(1));
+        let opened = connection.open_tmux_shell(24, 80, session_name(1), None);
         let (shell, _) = opened.await.unwrap();
         wait_for(&shell, "tmux ended at once").await;
         type_line(&shell, "echo alive-$((3 + 3))").await;
@@ -520,7 +520,7 @@ mod session_tests {
             return;
         };
         let connection = connect(&home, Exec::Run("sh")).await;
-        let opened = connection.open_tmux_shell(24, 80, session_name(1));
+        let opened = connection.open_tmux_shell(24, 80, session_name(1), None);
         let (shell, _) = opened.await.unwrap();
         tokio::time::sleep(Duration::from_secs(3)).await;
         type_line(&shell, "tmux kill-server").await;
@@ -548,13 +548,32 @@ mod session_tests {
             ),
         ] {
             let connection = connect(&home, exec).await;
-            let opened = connection.open_tmux_shell(24, 80, session_name(1));
+            let opened = connection.open_tmux_shell(24, 80, session_name(1), None);
             let (shell, start) = opened.await.unwrap();
             assert_eq!(start, TmuxStart::PlainShell);
             type_line(&shell, "echo alive-$((3 + 3))").await;
             let screen = wait_for(&shell, "alive-6").await;
             assert!(screen.contains(note), "{screen}");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recording_has_the_shell_from_its_first_line() {
+        let Some(home) = TestHome::new("") else {
+            return;
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let logs = crate::session_log::SessionLogs::new();
+        let (log, _failure) = logs.start(folder.path().to_path_buf(), "web.txt".to_string());
+        let connection = connect(&home, Exec::Print("hi\r\nflint-tmux:missing\r\n")).await;
+        let opened = connection.open_tmux_shell(24, 80, session_name(1), Some(log));
+        let (shell, _) = opened.await.unwrap();
+        type_line(&shell, "echo alive-$((3 + 3))").await;
+        wait_for(&shell, "alive-6").await;
+        logs.finish(Duration::from_secs(10));
+        let text = std::fs::read_to_string(folder.path().join("web.txt")).unwrap();
+        assert!(text.starts_with("tmux is not installed"), "{text}");
+        assert!(text.contains("\nalive-6\n"), "{text}");
     }
 
     #[test]

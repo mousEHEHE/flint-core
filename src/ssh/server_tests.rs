@@ -5,6 +5,8 @@ use russh::server::{self, Auth, ChannelOpenHandle, Msg, Session, VerifiedPublicK
 use russh::{Channel, MethodKind, MethodSet};
 
 use super::*;
+use crate::certificate::tests::{signed, FOREVER};
+use russh::keys::ssh_key::certificate::CertType;
 
 /// Accepts any key, then wants `second` as well. Once in, opens channels to the client.
 struct OddServer {
@@ -120,6 +122,7 @@ async fn sign_in(
             credential: AuthCredential::PrivateKey {
                 pem: key.unwrap(),
                 passphrase: None,
+                certificate: None,
             },
             expected_host_key: None,
             totp: None,
@@ -371,6 +374,7 @@ fn some_key() -> AuthCredential {
     AuthCredential::PrivateKey {
         pem: key.unwrap(),
         passphrase: None,
+        certificate: None,
     }
 }
 
@@ -517,4 +521,219 @@ async fn a_spent_code_is_followed_by_the_next_one() {
     assert!(result.is_ok(), "{result:?}");
     assert!(course.waits > 0 && course.asked.is_empty());
     assert_eq!(answers.len(), 1);
+}
+
+/// Takes a certificate, a key alone, both or neither, and notes what it was offered.
+struct CertificateServer {
+    takes_certificate: bool,
+    takes_key: bool,
+    /// The certificate is right, but a password is wanted as well.
+    is_half: bool,
+    /// The signature of the last offer.
+    signature: String,
+    tried: async_channel::Sender<String>,
+}
+
+impl server::Handler for CertificateServer {
+    type Error = russh::Error;
+
+    async fn auth_publickey_offered(
+        &mut self,
+        _: &str,
+        offer: server::PublicKeyOffer<'_>,
+    ) -> Result<Auth, Self::Error> {
+        self.signature = offer.algorithm.to_string();
+        Ok(Auth::Accept)
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        _: &str,
+        _: VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        let _ = self.tried.send(format!("key {}", self.signature)).await;
+        Ok(match self.takes_key {
+            true => Auth::Accept,
+            false => Auth::reject(),
+        })
+    }
+
+    async fn auth_openssh_certificate(
+        &mut self,
+        _: &str,
+        _: &Certificate,
+    ) -> Result<Auth, Self::Error> {
+        let tried = format!("certificate {}", self.signature);
+        let _ = self.tried.send(tried).await;
+        if self.is_half {
+            return Ok(Auth::Reject {
+                proceed_with_methods: Some(MethodSet::from(&[MethodKind::Password][..])),
+                partial_success: true,
+            });
+        }
+        Ok(match self.takes_certificate {
+            true => Auth::Accept,
+            false => Auth::reject(),
+        })
+    }
+
+    async fn auth_password(&mut self, _: &str, _: &str) -> Result<Auth, Self::Error> {
+        Ok(Auth::Accept)
+    }
+}
+
+/// Signs in to a server that takes (a certificate, a key alone). Returns what it was offered.
+async fn sign_in_with_certificate(
+    key: &keys::PrivateKey,
+    certificate: String,
+    (takes_certificate, takes_key): (bool, bool),
+    is_half: bool,
+) -> (Result<(), AuthError>, Vec<String>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tried, tried_rx) = async_channel::unbounded();
+    let mut config = server::Config::default();
+    config.keys = vec![ed25519_key()];
+    config.auth_rejection_time = Duration::ZERO;
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let server = CertificateServer {
+            takes_certificate,
+            takes_key,
+            is_half,
+            signature: String::new(),
+            tried,
+        };
+        let session = server::run_stream(Arc::new(config), stream, server).await;
+        let _ = session.unwrap().await;
+    });
+    let connection = SshConnection::spawn(SshRoute {
+        jumps: Vec::new(),
+        target: SshHop {
+            entry_id: "test".into(),
+            label: String::new(),
+            host: "127.0.0.1".into(),
+            port,
+            username: "test".into(),
+            credential: AuthCredential::PrivateKey {
+                pem: key.to_openssh(keys::ssh_key::LineEnding::LF).unwrap(),
+                passphrase: None,
+                certificate: Some(certificate),
+            },
+            expected_host_key: None,
+            totp: None,
+            forward_agent: false,
+            is_legacy: false,
+        },
+        proxy: None,
+    });
+    let (result, _) = follow(&connection, no_answer).await;
+    let tried = std::iter::from_fn(|| tried_rx.try_recv().ok()).collect();
+    (result, tried)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_certificate_is_offered_before_the_key_alone() {
+    let ed25519 = ed25519_key();
+    let rsa = include_str!("../../tests/fixtures/keys/rsa");
+    let rsa = keys::decode_secret_key(rsa, None).unwrap();
+    for (key, certificate, alone) in [
+        (&ed25519, "certificate ssh-ed25519", "key ssh-ed25519"),
+        // Never the SHA-1 signature with a server that knows better.
+        (&rsa, "certificate rsa-sha2-512", "key rsa-sha2-512"),
+    ] {
+        let line = signed(key.public_key(), CertType::User, FOREVER);
+        let try_with = |takes, is_half| sign_in_with_certificate(key, line.clone(), takes, is_half);
+
+        let (result, tried) = try_with((true, false), false).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(tried, [certificate]);
+
+        let (result, tried) = try_with((false, true), false).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(tried, [certificate, alone]);
+
+        let (result, _) = try_with((false, false), false).await;
+        assert!(
+            matches!(result, Err(AuthError::KeyRejected(_))),
+            "{result:?}"
+        );
+
+        // Half of the sign-in: the key alone is not tried after it.
+        let (result, tried) = try_with((false, true), true).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(tried, [certificate]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_names_the_date_of_a_certificate_that_does_not_count_now() {
+    let key = ed25519_key();
+    let line = |valid| signed(key.public_key(), CertType::User, valid);
+    let far = 4_000_000_000;
+    let refused = |line| sign_in_with_certificate(&key, line, (true, false), false);
+
+    let (result, _) = refused(line((1, 1_760_000_000))).await;
+    let date = date_and_minute(1_760_000_000);
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        format!("the server rejected this key for user 'test'. Its certificate expired on {date}")
+    );
+    let (result, _) = refused(line((far, u64::MAX))).await;
+    let text = result.unwrap_err().to_string();
+    assert!(text.contains(&format!("valid only from {}", date_and_minute(far as i64))));
+
+    // The key alone still signs in.
+    let (result, tried) = sign_in_with_certificate(&key, line((1, 2)), (true, true), false).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(tried, ["key ssh-ed25519"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_certificate_that_does_not_fit_is_ignored() {
+    let key = ed25519_key();
+    let foreign = signed(ed25519_key().public_key(), CertType::User, FOREVER);
+    let for_host = signed(key.public_key(), CertType::Host, FOREVER);
+    for certificate in ["garbage".to_string(), foreign, for_host] {
+        let (result, tried) =
+            sign_in_with_certificate(&key, certificate, (true, true), false).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(tried, ["key ssh-ed25519"]);
+    }
+}
+
+#[test]
+fn a_new_certificate_reaches_every_hop_with_its_key() {
+    let hop = |credential| SshHop {
+        entry_id: "test".into(),
+        label: String::new(),
+        host: "h".into(),
+        port: 22,
+        username: "u".into(),
+        credential,
+        expected_host_key: None,
+        totp: None,
+        forward_agent: false,
+        is_legacy: false,
+    };
+    let key = some_key();
+    let AuthCredential::PrivateKey { pem, .. } = key.clone() else {
+        unreachable!()
+    };
+    let mut route = SshRoute {
+        jumps: vec![
+            hop(key.clone()),
+            hop(AuthCredential::Agent),
+            hop(some_key()),
+        ],
+        target: hop(key),
+        proxy: None,
+    };
+    route.set_certificate(&pem, Some("new"));
+    let certificates = route.hops().map(|hop| match &hop.credential {
+        AuthCredential::PrivateKey { certificate, .. } => certificate.as_deref(),
+        _ => None,
+    });
+    let certificates: Vec<_> = certificates.collect();
+    assert_eq!(certificates, [Some("new"), None, None, Some("new")]);
 }

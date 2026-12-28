@@ -954,6 +954,8 @@ impl VaultManager {
             pem,
             passphrase,
             public_key: metadata.public_key,
+            certificate: None,
+            had_certificate: false,
             updated_at: now as i64,
         });
         self.save()?;
@@ -990,6 +992,29 @@ impl VaultManager {
             .find(|k| k.id == id)
             .ok_or(VaultError::KeyNotFound(id))?;
         key.name = new_name;
+        key.updated_at = unix_now() as i64;
+        self.save()
+    }
+
+    /// The text of a `*-cert.pub` file, or `None` to remove the certificate. An expired one is
+    /// taken: the server decides.
+    pub fn set_key_certificate(
+        &mut self,
+        id: Uuid,
+        certificate: Option<String>,
+    ) -> Result<(), VaultError> {
+        let key = self
+            .payload
+            .keys
+            .iter_mut()
+            .find(|k| k.id == id)
+            .ok_or(VaultError::KeyNotFound(id))?;
+        let certificate = certificate.map(|text| text.trim().to_string());
+        if let Some(text) = &certificate {
+            key.read_certificate(text)?;
+        }
+        key.had_certificate |= key.certificate.is_some();
+        key.certificate = certificate;
         key.updated_at = unix_now() as i64;
         self.save()
     }
@@ -1651,7 +1676,7 @@ fn key_type_display(key: &keys::PublicKey) -> String {
     }
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

@@ -1,7 +1,9 @@
 use super::*;
+use crate::certificate::tests::{signed, FOREVER};
 use crate::connection::ForwardKind;
 use crate::vault::sync::SyncState;
 use crate::vault::{HostSnippet, PortForward, ProxyAuth, ProxyKind};
+use russh::keys::ssh_key::certificate::CertType;
 
 fn kdf() -> KdfParams {
     KdfParams {
@@ -68,6 +70,10 @@ struct Full {
 fn full_vault(dir: &tempfile::TempDir) -> Full {
     let mut vault = empty_vault(dir, "full.bin");
     let key = vault.generate_key("deploy".into()).unwrap();
+    let line = vault.get_key(key).unwrap().public_line();
+    let public_key = russh::keys::PublicKey::from_openssh(&line).unwrap();
+    let certificate = signed(&public_key, CertType::User, FOREVER);
+    vault.set_key_certificate(key, Some(certificate)).unwrap();
     vault.generate_key("spare".into()).unwrap();
     let auth = ProxyAuth {
         username: "u".into(),
@@ -194,7 +200,10 @@ fn an_import_into_an_empty_vault_brings_everything_under_new_ids() {
     };
     assert_ne!(key_id, full.key);
     let (old_key, new_key) = (full.vault.get_key(full.key), vault.get_key(key_id));
-    assert_eq!(new_key.unwrap().pem, old_key.unwrap().pem);
+    let (old_key, new_key) = (old_key.unwrap(), new_key.unwrap());
+    assert_eq!(new_key.pem, old_key.pem);
+    assert!(new_key.certificate.is_some());
+    assert_eq!(new_key.certificate, old_key.certificate);
     let ProxyChoice::Use(proxy_id) = web.proxy else {
         panic!("the proxy is gone");
     };
