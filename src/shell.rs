@@ -9,7 +9,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
 use crate::password_prompt::is_password_prompt;
-use crate::term_emulator::{CommandInfo, TermEmulator};
+use crate::term_emulator::{BadPattern, CommandInfo, TermEmulator};
 use crate::terminal_folder::{FolderTracker, ShellFolder};
 
 /// While the window cannot be seen (minimized, hidden or fully covered), workers keep feeding
@@ -270,6 +270,13 @@ impl ShellHandle {
         rx.await.ok().flatten()
     }
 
+    /// The scrollback and the screen as plain text. `None` once the session is gone.
+    pub async fn all_text(&self) -> Option<String> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.cmd_tx.send(ShellCmd::AllText { reply: tx }).await;
+        rx.await.ok()
+    }
+
     pub async fn select_all(&self) -> Option<GridSelectionRange> {
         let (tx, rx) = oneshot::channel();
         let _ = self.cmd_tx.send(ShellCmd::SelectAll { reply: tx }).await;
@@ -278,11 +285,19 @@ impl ShellHandle {
 
     /// Returns the match count; an empty query clears the search. `None` once the session
     /// is gone, so a closed session is not shown as "no matches" while still on screen.
-    pub async fn set_search(&self, query: String) -> Option<usize> {
+    pub async fn set_search(
+        &self,
+        query: String,
+        is_regex: bool,
+    ) -> Option<Result<usize, BadPattern>> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .cmd_tx
-            .send(ShellCmd::SetSearch { query, reply: tx })
+            .send(ShellCmd::SetSearch {
+                query,
+                is_regex,
+                reply: tx,
+            })
             .await;
         rx.await.ok()
     }
@@ -364,12 +379,16 @@ pub enum ShellCmd {
     ExtractSelectionText {
         reply: oneshot::Sender<Option<String>>,
     },
+    AllText {
+        reply: oneshot::Sender<String>,
+    },
     SelectAll {
         reply: oneshot::Sender<Option<GridSelectionRange>>,
     },
     SetSearch {
         query: String,
-        reply: oneshot::Sender<usize>,
+        is_regex: bool,
+        reply: oneshot::Sender<Result<usize, BadPattern>>,
     },
     StepSearch {
         forward: bool,
@@ -816,12 +835,20 @@ fn apply_screen_command(emulator: &mut TermEmulator, cmd: ShellCmd) -> bool {
             let _ = reply.send(emulator.selection_to_string());
             return false;
         }
+        ShellCmd::AllText { reply } => {
+            let _ = reply.send(emulator.all_text());
+            return false;
+        }
         ShellCmd::SelectAll { reply } => {
             let _ = reply.send(emulator.select_all());
             return false;
         }
-        ShellCmd::SetSearch { query, reply } => {
-            let _ = reply.send(emulator.set_search(query));
+        ShellCmd::SetSearch {
+            query,
+            is_regex,
+            reply,
+        } => {
+            let _ = reply.send(emulator.set_search(query, is_regex));
         }
         ShellCmd::StepSearch { forward, reply } => {
             let _ = reply.send(emulator.step_search(forward));
@@ -1048,9 +1075,13 @@ mod tests {
         let (reply, matches) = oneshot::channel();
         let query = "words".to_string();
         cmd_tx
-            .send_blocking(ShellCmd::SetSearch { query, reply })
+            .send_blocking(ShellCmd::SetSearch {
+                query,
+                is_regex: false,
+                reply,
+            })
             .unwrap();
-        assert_eq!(matches.blocking_recv(), Ok(1));
+        assert_eq!(matches.blocking_recv(), Ok(Ok(1)));
 
         let (reply, _range) = oneshot::channel();
         cmd_tx.send_blocking(ShellCmd::SelectAll { reply }).unwrap();

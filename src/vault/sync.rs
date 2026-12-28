@@ -22,9 +22,10 @@ use trash::TrashReason;
 pub const MAX_ITEM_BYTES: usize = 64 * 1024;
 
 const ITEM_FORMAT: u8 = 1;
-/// Raise it when a record gets a new field, and name the field in `as_first_format` and
+/// Raise it when a record gets a new field, and name the field in `as_format` and
 /// `ServerEntry::restore_extras`: every device then reads its vaults again for what it had dropped.
-const RECORD_FORMAT: u32 = 1;
+/// 1 brought `color`, `totp` and `is_tmux`, 2 brought `is_legacy`.
+const RECORD_FORMAT: u32 = 2;
 const ITEM_KEY_PURPOSE: &str = "flint items v1";
 const AUTH_KEY_PURPOSE: &str = "flint auth v1";
 const RECOVERY_AUTH_KEY_PURPOSE: &str = "flint recovery auth v1";
@@ -308,10 +309,17 @@ impl Record {
         }
     }
 
-    /// This record as a build of format 0 kept it.
-    fn as_first_format(&self) -> Record {
+    /// This record as a build of an older `format` kept it.
+    fn as_format(&self, format: u32) -> Record {
         let mut record = self.clone();
-        if let Record::Entry(entry) = &mut record {
+        let Record::Entry(entry) = &mut record else {
+            return record;
+        };
+        if format < 2 {
+            entry.is_legacy = false;
+            entry.had_legacy = false;
+        }
+        if format < 1 {
             entry.color = None;
             entry.totp = None;
             entry.is_tmux = false;
@@ -1078,7 +1086,8 @@ impl VaultManager {
             return Ok((0, None));
         }
         let mut ledger = std::mem::take(ledger);
-        let is_second_read = ledger.is_outdated();
+        let old_format = ledger.is_outdated().then_some(ledger.format);
+        let is_second_read = old_format.is_some();
         if is_second_read {
             // All in one answer, so an interrupted one never gets here.
             ledger.cursor = 0;
@@ -1101,7 +1110,7 @@ impl VaultManager {
                 held.push(item);
                 continue;
             }
-            if self.take_in(&mut ledger, scope, &item_key, &item, is_second_read) {
+            if self.take_in(&mut ledger, scope, &item_key, &item, old_format) {
                 changed += 1;
             }
         }
@@ -1173,14 +1182,15 @@ impl VaultManager {
         }
     }
 
-    /// Returns whether a record changed here.
+    /// Returns whether a record changed here. `old_format` is set while everything is read again:
+    /// the format of the build that read it before.
     fn take_in(
         &mut self,
         ledger: &mut Ledger,
         scope: Option<Uuid>,
         item_key: &[u8; 32],
         item: &PulledItem,
-        is_second_read: bool,
+        old_format: Option<u32>,
     ) -> bool {
         let Some(mut theirs) = Record::open(item_key, item.id, &item.blob) else {
             tracing::warn!(id = %item.id, "skipping a synced item this build cannot read");
@@ -1274,10 +1284,11 @@ impl VaultManager {
         // A known version under a new revision, as after a new vault key: not edited there,
         // so any change here, a deletion too, is sent on top.
         // The version an older build read here, only without the fields it did not know.
-        let is_read_again = is_second_read
-            && ledger.items.get(&item.id).is_some_and(|known| {
-                known.rev == item.rev || known.hash == theirs.as_first_format().hash()
-            });
+        let is_read_again = old_format.is_some_and(|format| {
+            ledger.items.get(&item.id).is_some_and(|known| {
+                known.rev == item.rev || known.hash == theirs.as_format(format).hash()
+            })
+        });
         let is_unchanged_there =
             known_hash == Some(their_hash) || (is_read_again && mine.is_none());
         if has_left || is_unchanged_there {
@@ -2044,6 +2055,8 @@ mod tests {
             totp: None,
             is_tmux: false,
             had_extras: false,
+            is_legacy: false,
+            had_legacy: false,
             forward_agent: false,
             id: Uuid::new_v4(),
             label: label.into(),

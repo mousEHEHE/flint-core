@@ -715,6 +715,12 @@ pub struct ServerEntry {
     /// which tells its version from one where the user cleared them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub had_extras: bool,
+    /// An old server: SHA-1 key exchange and CBC ciphers are offered to it too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_legacy: bool,
+    /// `had_extras` for `is_legacy`, which 0.3.0 and 0.3.1 drop while they keep the other three.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub had_legacy: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -751,6 +757,8 @@ impl fmt::Debug for ServerEntry {
             .field("totp", &self.totp.as_ref().map(|_| "[redacted]"))
             .field("is_tmux", &self.is_tmux)
             .field("had_extras", &self.had_extras)
+            .field("is_legacy", &self.is_legacy)
+            .field("had_legacy", &self.had_legacy)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
             .finish_non_exhaustive()
@@ -764,16 +772,32 @@ impl ServerEntry {
         self.had_extras || self.color.is_some() || self.totp.is_some() || self.is_tmux
     }
 
+    /// The same for `is_legacy`.
+    fn knows_legacy(&self) -> bool {
+        self.had_legacy || self.is_legacy
+    }
+
     /// Take over what an older build dropped from this version. Returns whether it did.
     pub(crate) fn restore_extras(&mut self, other: &Self) -> bool {
-        if self.knows_extras() || !other.knows_extras() {
-            return false;
+        let has_lost_extras = !self.knows_extras() && other.knows_extras();
+        if has_lost_extras {
+            self.color = other.color;
+            self.totp = other.totp.clone();
+            self.is_tmux = other.is_tmux;
+            self.had_extras = true;
         }
-        self.color = other.color;
-        self.totp = other.totp.clone();
-        self.is_tmux = other.is_tmux;
-        self.had_extras = true;
-        true
+        let has_lost_legacy = !self.knows_legacy() && other.knows_legacy();
+        if has_lost_legacy {
+            self.is_legacy = other.is_legacy;
+            self.had_legacy = true;
+        }
+        has_lost_extras || has_lost_legacy
+    }
+
+    /// For a version that takes the place of `previous`: what it lacks was cleared on purpose.
+    pub(crate) fn mark_cleared_since(&mut self, previous: &Self) {
+        self.had_extras |= previous.knows_extras();
+        self.had_legacy |= previous.knows_legacy();
     }
 
     /// The secret of one-time codes is one person's: a team never gets it. The marker tells the

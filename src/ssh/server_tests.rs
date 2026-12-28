@@ -124,6 +124,7 @@ async fn sign_in(
             expected_host_key: None,
             totp: None,
             forward_agent: false,
+            is_legacy: false,
         },
         proxy: None,
     });
@@ -170,6 +171,80 @@ async fn channels_nobody_asked_for_are_refused() {
     for kind in ["agent", "forward", "x11", "session"] {
         let answer = tokio::time::timeout(Duration::from_secs(10), opened.recv()).await;
         assert_eq!(answer.unwrap().unwrap(), (kind, false));
+    }
+}
+
+/// Signs in to a server that has only `kex` and `cipher`.
+async fn sign_in_to_old(
+    kex: russh::kex::Name,
+    cipher: russh::cipher::Name,
+    is_legacy: bool,
+) -> Result<(), AuthError> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut config = server::Config::default();
+    config.keys = vec![ed25519_key()];
+    config.preferred.kex = vec![kex].into();
+    config.preferred.cipher = vec![cipher].into();
+    config.preferred.mac = vec![russh::mac::HMAC_SHA1].into();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (opened, _) = async_channel::unbounded();
+        let server = OddServer {
+            second: None,
+            opened,
+        };
+        // The refused client makes it fail.
+        if let Ok(session) = server::run_stream(Arc::new(config), stream, server).await {
+            let _ = session.await;
+        }
+    });
+    let connection = SshConnection::spawn(SshRoute {
+        jumps: Vec::new(),
+        target: SshHop {
+            entry_id: "test".into(),
+            label: String::new(),
+            host: "127.0.0.1".into(),
+            port,
+            username: "test".into(),
+            credential: some_key(),
+            expected_host_key: None,
+            totp: None,
+            forward_agent: false,
+            is_legacy,
+        },
+        proxy: None,
+    });
+    follow(&connection, no_answer).await.0
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_server_connects_only_when_the_host_is_marked_as_one() {
+    use russh::{cipher, kex};
+    for (kex, cipher) in [
+        (kex::DH_G14_SHA1, cipher::AES_256_CBC),
+        (kex::DH_GEX_SHA1, cipher::AES_192_CBC),
+        (kex::DH_G1_SHA1, cipher::TRIPLE_DES_CBC),
+        (kex::CURVE25519, cipher::AES_128_CBC),
+        (kex::DH_G1_SHA1, cipher::AES_256_CTR),
+    ] {
+        let name = format!("{} {}", kex.as_ref(), cipher.as_ref());
+        match sign_in_to_old(kex, cipher, false).await {
+            Err(AuthError::ConnectionFailed(text)) => assert_eq!(text, ONLY_OLD_ALGORITHMS),
+            other => panic!("{name}: {other:?}"),
+        }
+        let result = sign_in_to_old(kex, cipher, true).await;
+        assert!(result.is_ok(), "{name}: {result:?}");
+    }
+    // Marking the host would not help here.
+    let unknown = kex::DH_G18_SHA512;
+    for is_legacy in [false, true] {
+        match sign_in_to_old(unknown, cipher::AES_256_CTR, is_legacy).await {
+            Err(AuthError::ConnectionFailed(text)) => {
+                assert_eq!(text, "No common key exchange algorithm");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }
 
@@ -284,6 +359,7 @@ async fn code_sign_in(
             expected_host_key: None,
             totp: Some(TotpSecret::parse(secret).unwrap()),
             forward_agent: false,
+            is_legacy: false,
         },
         proxy: None,
     });

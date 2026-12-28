@@ -89,8 +89,34 @@ fn a_host_without_the_new_fields_keeps_the_hash_an_older_build_gave_it() {
         };
         let record = Record::Entry(colored);
         assert_ne!(record.hash(), hash);
-        assert_eq!(record.as_first_format().hash(), hash);
+        assert_eq!(record.as_format(0).hash(), hash);
     }
+}
+
+/// Made by a build of format 1 from this same host.
+const HASH_OF_FORMAT_1: &str = "f511a8b9fe053a9d7f12e47fef70a6827299c709875da74b0ace3eb1007520d1";
+
+#[test]
+fn a_host_without_the_old_server_option_keeps_the_hash_0_3_1_gave_it() {
+    let entry = ServerEntry {
+        id: id(1),
+        color: Some(3),
+        totp: Some("SECRET".into()),
+        is_tmux: true,
+        had_extras: true,
+        ..host("web")
+    };
+    let hash = Record::Entry(entry.clone()).hash();
+    let hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(hex, HASH_OF_FORMAT_1);
+
+    let old_server = Record::Entry(ServerEntry {
+        is_legacy: true,
+        had_legacy: true,
+        ..entry
+    });
+    assert_ne!(old_server.hash(), hash);
+    assert_eq!(old_server.as_format(1).hash(), hash);
 }
 
 #[test]
@@ -356,8 +382,9 @@ fn a_code_secret_never_reaches_a_team() {
     }
 }
 
-/// What flint 0.2.8 keeps of a vault it has synced: the same hosts without the new fields.
-fn as_older_build(vault: &mut VaultManager) {
+/// What a build of `format` keeps of a vault it has synced: the same hosts without the fields that
+/// came later. 0.2.8 is format 0, 0.3.1 is format 1.
+fn as_older_build(vault: &mut VaultManager, format: u32) {
     let state = vault.payload.sync.as_mut().unwrap();
     for entry in &mut vault.payload.entries {
         let vault_id = state.shared.get(&entry.id).copied();
@@ -365,7 +392,7 @@ fn as_older_build(vault: &mut VaultManager) {
         let known = ledger.items.get_mut(&entry.id).unwrap();
         let record = Record::Entry(entry.clone());
         let is_edited = known.hash != record.hash();
-        let Record::Entry(old) = record.as_first_format() else {
+        let Record::Entry(old) = record.as_format(format) else {
             unreachable!()
         };
         *entry = old;
@@ -383,12 +410,20 @@ fn rename(vault: &mut VaultManager, n: u128, label: &str, updated_at: i64) {
 }
 
 /// Sync the devices in turn until nobody has anything to send, the last one as 0.2.8.
-fn settle<const N: usize>(servers: &mut FakeServers, mut vaults: [&mut VaultManager; N]) {
+fn settle<const N: usize>(servers: &mut FakeServers, vaults: [&mut VaultManager; N]) {
+    settle_with(servers, 0, vaults);
+}
+
+fn settle_with<const N: usize>(
+    servers: &mut FakeServers,
+    last_format: u32,
+    mut vaults: [&mut VaultManager; N],
+) {
     for _ in 0..4 {
         for (at, vault) in vaults.iter_mut().enumerate() {
             servers.sync(vault);
             if at == N - 1 {
-                as_older_build(vault);
+                as_older_build(vault, last_format);
             }
         }
     }
@@ -519,7 +554,7 @@ fn share_a_host_with_a_code_secret(is_old: bool, edited_at: Option<i64>) {
     assert!(second.get_entry(id(WEB)).unwrap().totp.is_some());
 
     if is_old {
-        as_older_build(&mut first);
+        as_older_build(&mut first, 0);
     }
     first.share_entry(id(WEB), general).unwrap();
     servers.sync(&mut first);
@@ -540,7 +575,7 @@ fn share_a_host_with_a_code_secret(is_old: bool, edited_at: Option<i64>) {
             is_clean(&servers);
         }
         if is_old {
-            as_older_build(&mut first);
+            as_older_build(&mut first, 0);
         }
     }
     let label = |vault: &VaultManager| vault.get_entry(id(WEB)).unwrap().label;
@@ -625,7 +660,7 @@ fn a_code_secret_already_in_a_team_host_is_not_sent() {
 
     // A version of an older build does not take it either.
     servers.sync(&mut old);
-    as_older_build(&mut old);
+    as_older_build(&mut old, 0);
     rename(&mut old, SHARED, "by 0.2.8", 20);
     servers.sync(&mut old);
     servers.sync(&mut first);
@@ -633,4 +668,118 @@ fn a_code_secret_already_in_a_team_host_is_not_sent() {
     assert_eq!(first.get_entry(id(SHARED)).unwrap().totp, None);
     servers.sync(&mut first);
     is_clean(&servers);
+}
+
+/// Two devices with a personal and a team host, both coloured and marked as old servers. The
+/// second device runs 0.3.1.
+fn old_servers_and_0_3_1(dir: &tempfile::TempDir) -> (VaultManager, VaultManager, FakeServers) {
+    let mut first = synced_vault(dir, "first.bin");
+    let mut old = second_device(dir, &first);
+    for vault in [&mut first, &mut old] {
+        join_team(vault, id(100), &[(id(TEAM_VAULT), None)]);
+    }
+    for (n, label) in [(WEB, "web"), (SHARED, "shared"), (GONE, "gone")] {
+        let entry = ServerEntry {
+            id: id(n),
+            color: Some(3),
+            is_legacy: true,
+            ..host(label)
+        };
+        first.add_entry(entry).unwrap();
+    }
+    first.share_entry(id(SHARED), id(TEAM_VAULT)).unwrap();
+    let mut servers = FakeServers::default();
+    settle_with(&mut servers, 1, [&mut first, &mut old]);
+    assert_eq!(old_server_options(&old), [(Some(3), false); 2]);
+    (first, old, servers)
+}
+
+fn old_server_options(vault: &VaultManager) -> [(Option<u8>, bool); 2] {
+    [WEB, SHARED].map(|n| {
+        let entry = vault.get_entry(id(n)).unwrap();
+        (entry.color, entry.is_legacy)
+    })
+}
+
+#[test]
+fn an_edit_by_0_3_1_leaves_a_host_an_old_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut first, mut old, mut servers) = old_servers_and_0_3_1(&dir);
+    for n in [WEB, SHARED] {
+        let edited = ServerEntry {
+            label: format!("{n} by 0.3.1"),
+            color: Some(5),
+            updated_at: 20,
+            ..old.get_entry(id(n)).unwrap()
+        };
+        old.update_entry(edited).unwrap();
+    }
+    servers.sync(&mut old);
+    settle_with(&mut servers, 1, [&mut first, &mut old]);
+    assert_eq!(old_server_options(&first), [(Some(5), true); 2]);
+    assert_eq!(first.get_entry(id(WEB)).unwrap().label, "1 by 0.3.1");
+
+    // Cleared by a build that knows it: that stays, also after an edit by 0.3.1.
+    for n in [WEB, SHARED] {
+        let cleared = ServerEntry {
+            is_legacy: false,
+            // As the forms send it.
+            had_legacy: false,
+            updated_at: 21,
+            ..first.get_entry(id(n)).unwrap()
+        };
+        first.update_entry(cleared).unwrap();
+    }
+    settle_with(&mut servers, 1, [&mut first, &mut old]);
+    rename(&mut old, WEB, "again", 22);
+    rename(&mut old, SHARED, "again", 22);
+    servers.sync(&mut old);
+    settle_with(&mut servers, 1, [&mut first, &mut old]);
+    let mut fresh = synced_vault(&dir, "fresh.bin");
+    *fresh.dek = *first.dek;
+    join_team(&mut fresh, id(100), &[(id(TEAM_VAULT), None)]);
+    servers.sync(&mut fresh);
+    for vault in [&first, &fresh] {
+        assert_eq!(old_server_options(vault), [(Some(5), false); 2]);
+        assert_eq!(vault.get_entry(id(WEB)).unwrap().label, "again");
+    }
+}
+
+/// The device of 0.3.1 gets this build.
+fn update_from_0_3_1(vault: &mut VaultManager) {
+    let state = vault.payload.sync.as_mut().unwrap();
+    state.personal.format = 1;
+    for team_vault in state.team_vaults.values_mut() {
+        team_vault.ledger.format = 1;
+    }
+}
+
+#[test]
+fn a_device_updated_from_0_3_1_gets_the_old_server_option_back() {
+    for has_new_keys in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut first, mut old, mut servers) = old_servers_and_0_3_1(&dir);
+        // Not sent yet when the update comes.
+        rename(&mut old, WEB, "web here", 20);
+        old.delete_entry(id(GONE)).unwrap();
+        if has_new_keys {
+            servers.0.values_mut().for_each(|server| server.rotate());
+        }
+
+        update_from_0_3_1(&mut old);
+        assert_eq!(sent(&old), []);
+        assert!(old.begin_sync().iter().all(|job| job.cursor == 0));
+        servers.sync(&mut old);
+        assert_eq!(old_server_options(&old), [(Some(3), true); 2]);
+        assert_eq!(sent(&old), [(id(WEB), false), (id(GONE), true)]);
+        assert!(old.begin_sync().iter().all(|job| job.cursor > 0));
+
+        servers.sync(&mut old);
+        servers.sync(&mut first);
+        for vault in [&first, &old] {
+            assert_eq!(labels(vault), ["shared", "web here"]);
+            assert_eq!(old_server_options(vault), [(Some(3), true); 2]);
+            assert!(!vault.has_unsynced_changes());
+        }
+    }
 }

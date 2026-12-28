@@ -120,11 +120,12 @@ fn an_edit_that_loses_to_another_device_can_be_put_back() {
 }
 
 #[test]
-fn a_restored_version_without_a_colour_takes_it_away_everywhere() {
+fn a_restored_version_without_the_new_fields_takes_them_away_everywhere() {
     let dir = tempfile::tempdir().unwrap();
     let (mut first, mut second, mut server, web, _) = two_devices_with_hosts(&dir);
     let colored = ServerEntry {
         color: Some(3),
+        is_legacy: true,
         updated_at: 9,
         ..first.get_entry(web.id).unwrap()
     };
@@ -138,7 +139,8 @@ fn a_restored_version_without_a_colour_takes_it_away_everywhere() {
     server.sync(&mut second);
     server.sync(&mut first);
     for vault in [&first, &second] {
-        assert_eq!(vault.get_entry(web.id).unwrap().color, None);
+        let web = vault.get_entry(web.id).unwrap();
+        assert_eq!((web.color, web.is_legacy), (None, false));
         assert!(!vault.has_unsynced_changes());
     }
 }

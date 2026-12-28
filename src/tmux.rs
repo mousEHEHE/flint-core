@@ -382,6 +382,7 @@ mod session_tests {
                 expected_host_key: None,
                 totp: None,
                 forward_agent: false,
+                is_legacy: false,
             },
             proxy: None,
         });

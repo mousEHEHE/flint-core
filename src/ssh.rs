@@ -237,6 +237,8 @@ pub struct SshHop {
     pub totp: Option<TotpSecret>,
     /// Only the target's counts: a bastion never gets the agent.
     pub forward_agent: bool,
+    /// Offer this machine the old algorithms too.
+    pub is_legacy: bool,
 }
 
 /// Zero or more bastions, then the target. Only the first hop is reached over
@@ -1903,7 +1905,20 @@ const MACS: &[russh::mac::Name] = &[
     russh::mac::HMAC_SHA1,
 ];
 
-fn client_config() -> client::Config {
+/// Behind the others, so that a modern one always wins. Only for a host marked as an old server.
+const LEGACY_KEY_EXCHANGES: &[russh::kex::Name] = &[
+    russh::kex::DH_G14_SHA1,
+    russh::kex::DH_GEX_SHA1,
+    russh::kex::DH_G1_SHA1,
+];
+const LEGACY_CIPHERS: &[russh::cipher::Name] = &[
+    russh::cipher::AES_256_CBC,
+    russh::cipher::AES_192_CBC,
+    russh::cipher::AES_128_CBC,
+    russh::cipher::TRIPLE_DES_CBC,
+];
+
+fn client_config(is_legacy: bool) -> client::Config {
     let mut config = client::Config::default();
     // Keepalive finds a dead link in under 3 min, so a short stall does not kill
     // the session. No inactivity timeout: it would close healthy idle sessions.
@@ -1913,7 +1928,12 @@ fn client_config() -> client::Config {
     config.preferred.kex = KEY_EXCHANGES.into();
     config.preferred.key = HOST_KEYS.into();
     config.preferred.mac = MACS.into();
-    // russh asks for 3072 bits, which CentOS 7 and old routers do not have.
+    if is_legacy {
+        config.preferred.kex.to_mut().extend(LEGACY_KEY_EXCHANGES);
+        config.preferred.cipher.to_mut().extend(LEGACY_CIPHERS);
+    }
+    // russh asks for 3072 bits, which CentOS 7 and old routers do not have. Below 2048 it takes
+    // nothing.
     config.gex = client::GexParams::new(2048, 3072, 8192).expect("sizes in order");
     config
 }
@@ -3018,7 +3038,7 @@ where
 
     // check_server_key may wait on a user prompt; this timeout pauses for it.
     let connect_result = with_handshake_timeout(
-        client::connect_stream(Arc::new(client_config()), stream, handler),
+        client::connect_stream(Arc::new(client_config(hop.is_legacy)), stream, handler),
         &prompt_pending,
     )
     .await
@@ -3036,7 +3056,11 @@ where
             Some(russh::Error::UnknownKey) => AuthError::HostKeyRejected,
             Some(russh::Error::NoCommonAlgo { kind, ours, theirs }) => {
                 tracing::warn!(?kind, ?ours, ?theirs, "nothing in common with the server");
-                AuthError::ConnectionFailed(nothing_in_common(kind).to_string())
+                let message = match !hop.is_legacy && has_legacy_algorithm(kind, theirs) {
+                    true => ONLY_OLD_ALGORITHMS,
+                    false => nothing_in_common(kind),
+                };
+                AuthError::ConnectionFailed(message.to_string())
             }
             _ => AuthError::ConnectionFailed(e.to_string()),
         }
@@ -3689,6 +3713,20 @@ pub fn check_key_passphrase(pem: &str, passphrase: Option<&str>) -> Option<KeyIs
         Err(keys::Error::KeyIsEncrypted) => Some(KeyIssue::MissingPassphrase),
         Err(_) if pass.is_some() => Some(KeyIssue::WrongPassphrase),
         Err(_) => None,
+    }
+}
+
+const ONLY_OLD_ALGORITHMS: &str = "This server only knows old, weak algorithms. Turn on “Old servers and routers” in Settings > Sidebar & panels, then “Allow old encryption” in this host's settings.";
+
+/// Whether the host could connect if it was marked as an old server.
+fn has_legacy_algorithm(kind: &russh::AlgorithmKind, theirs: &[String]) -> bool {
+    let is_offered = |name: &str| theirs.iter().any(|their| their == name);
+    match kind {
+        russh::AlgorithmKind::Kex => LEGACY_KEY_EXCHANGES
+            .iter()
+            .any(|name| is_offered(name.as_ref())),
+        russh::AlgorithmKind::Cipher => LEGACY_CIPHERS.iter().any(|name| is_offered(name.as_ref())),
+        _ => false,
     }
 }
 

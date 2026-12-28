@@ -13,6 +13,7 @@ use alacritty_terminal::term::{ClipboardType, Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{
     ClearMode, Color, CursorShape, CursorStyle, Handler, NamedColor, Processor, Rgb,
 };
+use regex::{Regex, RegexBuilder};
 
 use crate::shell::{
     AppCursorShape, GridPoint, GridSelectionRange, MouseModeFlags, ScrollTarget, SelectionSide,
@@ -129,12 +130,18 @@ impl EventListener for ReplyCollector {
     }
 }
 
+/// The search pattern is no regular expression, or too large a one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BadPattern;
+
 pub struct TermEmulator {
     term: Term<ReplyCollector>,
     processor: Processor,
     replies: ReplyCollector,
     /// Query of the terminal search bar; empty means no search is running.
     search: String,
+    /// The query as a regular expression, when it is one.
+    pattern: Option<Regex>,
     /// The match the user last stepped to, in absolute buffer coordinates. Painted
     /// apart from the others; next/prev continue from it.
     current_match: Option<GridSelectionRange>,
@@ -188,6 +195,7 @@ impl TermEmulator {
             processor,
             replies,
             search: String::new(),
+            pattern: None,
             current_match: None,
             scrollback_lines,
             marks: CommandMarks::default(),
@@ -499,16 +507,29 @@ impl TermEmulator {
         self.term.selection_to_string()
     }
 
+    /// The first and the last cell of the buffer.
+    fn buffer_bounds(&self) -> (AlacPoint, AlacPoint) {
+        let grid = self.term.grid();
+        // The topmost line is the oldest scrollback row, not the first row on screen.
+        (
+            AlacPoint::new(grid.topmost_line(), Column(0)),
+            AlacPoint::new(grid.bottommost_line(), grid.last_column()),
+        )
+    }
+
+    /// The scrollback and the screen as text. A line wrapped over several rows is one line.
+    pub fn all_text(&self) -> String {
+        let (start, end) = self.buffer_bounds();
+        let text = self.term.bounds_to_string(start, end);
+        let lines: Vec<&str> = text
+            .split('\n')
+            .map(|line| line.trim_end_matches(' '))
+            .collect();
+        lines.join("\n").trim_end_matches('\n').to_string()
+    }
+
     pub fn select_all(&mut self) -> Option<GridSelectionRange> {
-        let (start, end) = {
-            let grid = self.term.grid();
-            let cols = grid.columns();
-            // The topmost line is the oldest scrollback row, not the first row on screen.
-            (
-                AlacPoint::new(grid.topmost_line(), Column(0)),
-                AlacPoint::new(grid.bottommost_line(), Column(cols - 1)),
-            )
-        };
+        let (start, end) = self.buffer_bounds();
         let mut sel = Selection::new(AlacSelectionType::Simple, start, Side::Left);
         sel.update(end, Side::Right);
         self.term.selection = Some(sel);
@@ -521,11 +542,21 @@ impl TermEmulator {
 }
 
 impl TermEmulator {
-    /// Returns the match count in the whole buffer. An empty query turns the search off.
-    pub fn set_search(&mut self, query: String) -> usize {
-        self.search = query;
+    /// Returns the match count in the whole buffer. An empty query turns the search off, and so
+    /// does a bad pattern.
+    pub fn set_search(&mut self, query: String, is_regex: bool) -> Result<usize, BadPattern> {
+        self.search.clear();
+        self.pattern = None;
         self.current_match = None;
-        self.find_all().len()
+        if is_regex {
+            let pattern = RegexBuilder::new(&query)
+                .case_insensitive(!has_uppercase_literal(&query))
+                .build()
+                .map_err(|_| BadPattern)?;
+            self.pattern = Some(pattern);
+        }
+        self.search = query;
+        Ok(self.find_all().len())
     }
 
     /// Returns the 1-based position of the match and the total; `(0, 0)` if none.
@@ -616,6 +647,10 @@ impl TermEmulator {
         let mut matches = Vec::new();
         for line in first..=last {
             self.read_row(line, &mut chars, &mut columns);
+            if let Some(pattern) = &self.pattern {
+                self.find_pattern_in_row(line, &chars, &columns, pattern, &mut matches);
+                continue;
+            }
             self.find_in_row(
                 line,
                 &chars,
@@ -665,7 +700,6 @@ impl TermEmulator {
         if needle.len() > chars.len() {
             return;
         }
-        let row = &self.term.grid()[Line(line)];
 
         let mut start = 0;
         while start + needle.len() <= chars.len() {
@@ -674,20 +708,57 @@ impl TermEmulator {
                 continue;
             };
 
-            let first_column = columns[start];
-            let last_column = columns[end - 1];
-            let is_wide = row[Column(last_column)].flags.contains(Flags::WIDE_CHAR);
-            matches.push(GridSelectionRange {
-                start: GridPoint {
-                    line,
-                    column: first_column,
-                },
-                end: GridPoint {
-                    line,
-                    column: last_column + usize::from(is_wide),
-                },
-            });
+            matches.push(self.match_range(line, columns[start], columns[end - 1]));
             start = end;
+        }
+    }
+
+    fn find_pattern_in_row(
+        &self,
+        line: i32,
+        chars: &[char],
+        columns: &[usize],
+        pattern: &Regex,
+        matches: &mut Vec<GridSelectionRange>,
+    ) {
+        let text: String = chars.iter().collect();
+        // One column per byte, as the pattern counts in bytes.
+        let columns: Vec<usize> = chars
+            .iter()
+            .zip(columns)
+            .flat_map(|(c, column)| std::iter::repeat_n(*column, c.len_utf8()))
+            .collect();
+        // Without the blank rest of the row, so that `$` is the end of its text.
+        let text = text.trim_end_matches(' ');
+
+        let mut free_from = 0;
+        for found in pattern.find_iter(text).filter(|found| !found.is_empty()) {
+            let range = self.match_range(line, columns[found.start()], columns[found.end() - 1]);
+            // A combining mark shares its cell with the match before it.
+            if range.start.column >= free_from {
+                free_from = range.end.column + 1;
+                matches.push(range);
+            }
+        }
+    }
+
+    fn match_range(
+        &self,
+        line: i32,
+        first_column: usize,
+        last_column: usize,
+    ) -> GridSelectionRange {
+        let last_cell = &self.term.grid()[Line(line)][Column(last_column)];
+        let is_wide = last_cell.flags.contains(Flags::WIDE_CHAR);
+        GridSelectionRange {
+            start: GridPoint {
+                line,
+                column: first_column,
+            },
+            end: GridPoint {
+                line,
+                column: last_column + usize::from(is_wide),
+            },
         }
     }
 
@@ -756,6 +827,32 @@ fn chars_match(a: char, b: char, is_case_sensitive: bool) -> bool {
         return a.eq_ignore_ascii_case(&b);
     }
     a.to_lowercase().eq(b.to_lowercase())
+}
+
+/// Smart case of a pattern: the letters of an escape (`\S`, `\p{Lu}`, `\x4A`) do not count.
+fn has_uppercase_literal(pattern: &str) -> bool {
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        if c.is_uppercase() {
+            return true;
+        }
+        if c != '\\' {
+            continue;
+        }
+        let argument_length = match chars.next() {
+            Some('p' | 'P') => 1,
+            Some('x') => 2,
+            Some('u') => 4,
+            Some('U') => 8,
+            _ => continue,
+        };
+        if chars.as_str().starts_with('{') {
+            chars.find(|c| *c == '}');
+        } else {
+            chars.nth(argument_length - 1);
+        }
+    }
+    false
 }
 
 fn to_alac_ty(ty: SelectionType) -> AlacSelectionType {
@@ -964,10 +1061,10 @@ mod tests {
     #[test]
     fn search_finds_text_with_combining_marks_with_or_without_them() {
         let mut emulator = emulator_with(&["cafe\u{301}s", "и\u{306}од"]);
-        assert_eq!(emulator.set_search("cafes".into()), 1);
-        assert_eq!(emulator.set_search("cafe\u{301}s".into()), 1);
-        assert_eq!(emulator.set_search("cafe\u{300}s".into()), 0);
-        assert_eq!(emulator.set_search("и\u{306}од".into()), 1);
+        assert_eq!(emulator.set_search("cafes".into(), false), Ok(1));
+        assert_eq!(emulator.set_search("cafe\u{301}s".into(), false), Ok(1));
+        assert_eq!(emulator.set_search("cafe\u{300}s".into(), false), Ok(0));
+        assert_eq!(emulator.set_search("и\u{306}од".into(), false), Ok(1));
         assert_eq!(emulator.step_search(true), (1, 1));
         let hit = emulator.snapshot().current_match.unwrap();
         assert_eq!((hit.start.column, hit.end.column), (0, 2));
@@ -1076,7 +1173,7 @@ mod tests {
         let mut emulator = emulator_with(&["old", "b", "c", "d", "e", "f", "g", "tail"]);
         emulator.scroll_to(ScrollTarget::Top);
         emulator.select_all();
-        emulator.set_search("old".to_string());
+        emulator.set_search("old".to_string(), false).unwrap();
         emulator.step_search(true);
 
         emulator.clear_scrollback();
@@ -1088,7 +1185,7 @@ mod tests {
         assert!(snapshot.selection.is_none());
         assert!(snapshot.current_match.is_none());
         assert!(snapshot.cells.iter().flatten().all(|cell| cell.c == ' '));
-        assert_eq!(emulator.set_search("tail".to_string()), 0);
+        assert_eq!(emulator.set_search("tail".to_string(), false), Ok(0));
     }
 
     #[test]
@@ -1110,7 +1207,7 @@ mod tests {
         // What readline and zsh send back for Ctrl-L.
         emulator.advance(b"\x1b[H\x1b[2J$ ");
 
-        assert_eq!(emulator.set_search("secret".to_string()), 0);
+        assert_eq!(emulator.set_search("secret".to_string(), false), Ok(0));
         // alacritty scrolls one row out even when the screen is already blank.
         assert!(emulator.snapshot().history_size <= 1);
     }
@@ -1152,45 +1249,45 @@ mod tests {
     #[test]
     fn finds_every_match_in_the_buffer() {
         let mut emulator = emulator_with(&["error one", "fine", "error two"]);
-        assert_eq!(emulator.set_search("error".to_string()), 2);
+        assert_eq!(emulator.set_search("error".to_string(), false), Ok(2));
     }
 
     #[test]
     fn repeated_match_on_one_row_is_found_once_per_occurrence() {
         let mut emulator = emulator_with(&["ab ab ab"]);
-        assert_eq!(emulator.set_search("ab".to_string()), 3);
+        assert_eq!(emulator.set_search("ab".to_string(), false), Ok(3));
     }
 
     #[test]
     fn overlapping_occurrences_do_not_double_count() {
         let mut emulator = emulator_with(&["aaaa"]);
-        assert_eq!(emulator.set_search("aa".to_string()), 2);
+        assert_eq!(emulator.set_search("aa".to_string(), false), Ok(2));
     }
 
     #[test]
     fn lowercase_query_matches_any_case() {
         let mut emulator = emulator_with(&["Error", "error"]);
-        assert_eq!(emulator.set_search("error".to_string()), 2);
+        assert_eq!(emulator.set_search("error".to_string(), false), Ok(2));
     }
 
     #[test]
     fn query_with_uppercase_matches_exactly() {
         let mut emulator = emulator_with(&["Error", "error"]);
-        assert_eq!(emulator.set_search("Error".to_string()), 1);
+        assert_eq!(emulator.set_search("Error".to_string(), false), Ok(1));
     }
 
     #[test]
     fn empty_query_turns_the_search_off() {
         let mut emulator = emulator_with(&["error"]);
-        emulator.set_search("error".to_string());
-        assert_eq!(emulator.set_search(String::new()), 0);
+        emulator.set_search("error".to_string(), false).unwrap();
+        assert_eq!(emulator.set_search(String::new(), false), Ok(0));
         assert!(emulator.snapshot().search_matches.is_empty());
     }
 
     #[test]
     fn match_range_covers_the_query() {
         let mut emulator = emulator_with(&["ab error cd"]);
-        emulator.set_search("error".to_string());
+        emulator.set_search("error".to_string(), false).unwrap();
         let matches = emulator.snapshot().search_matches;
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].start.column, 3);
@@ -1200,7 +1297,7 @@ mod tests {
     #[test]
     fn stepping_walks_the_matches_and_wraps_around() {
         let mut emulator = emulator_with(&["hit", "hit"]);
-        emulator.set_search("hit".to_string());
+        emulator.set_search("hit".to_string(), false).unwrap();
         assert_eq!(emulator.step_search(true), (1, 2));
         assert_eq!(emulator.step_search(true), (2, 2));
         assert_eq!(emulator.step_search(true), (1, 2));
@@ -1210,7 +1307,7 @@ mod tests {
     #[test]
     fn stepping_without_matches_reports_nothing() {
         let mut emulator = emulator_with(&["nothing here"]);
-        emulator.set_search("missing".to_string());
+        emulator.set_search("missing".to_string(), false).unwrap();
         assert_eq!(emulator.step_search(true), (0, 0));
         assert!(emulator.snapshot().current_match.is_none());
     }
@@ -1219,14 +1316,14 @@ mod tests {
     fn snapshot_carries_only_the_visible_matches() {
         // 8 rows into a 6-row terminal: the first rows are pushed into history.
         let mut emulator = emulator_with(&["old hit", "b", "c", "d", "e", "f", "g", "new hit"]);
-        assert_eq!(emulator.set_search("hit".to_string()), 2);
+        assert_eq!(emulator.set_search("hit".to_string(), false), Ok(2));
         assert_eq!(emulator.snapshot().search_matches.len(), 1);
     }
 
     #[test]
     fn stepping_to_an_off_screen_match_scrolls_it_into_view() {
         let mut emulator = emulator_with(&["old hit", "b", "c", "d", "e", "f", "g", "tail"]);
-        emulator.set_search("hit".to_string());
+        emulator.set_search("hit".to_string(), false).unwrap();
         emulator.step_search(true);
 
         let snapshot = emulator.snapshot();
@@ -1238,7 +1335,7 @@ mod tests {
     #[test]
     fn output_that_does_not_scroll_keeps_the_current_match() {
         let mut emulator = emulator_with(&["hit"]);
-        emulator.set_search("hit".to_string());
+        emulator.set_search("hit".to_string(), false).unwrap();
         emulator.step_search(true);
         let before = emulator.snapshot().current_match;
         assert!(before.is_some());
@@ -1251,7 +1348,7 @@ mod tests {
     #[test]
     fn scrolled_output_moves_the_current_match_with_its_text() {
         let mut emulator = emulator_with(&["hit"]);
-        emulator.set_search("hit".to_string());
+        emulator.set_search("hit".to_string(), false).unwrap();
         emulator.step_search(true);
         let before = emulator
             .snapshot()
@@ -1282,7 +1379,7 @@ mod tests {
     #[test]
     fn stepping_keeps_advancing_while_output_arrives() {
         let mut emulator = emulator_with(&["hit a", "hit b", "hit c"]);
-        emulator.set_search("hit".to_string());
+        emulator.set_search("hit".to_string(), false).unwrap();
         assert_eq!(emulator.step_search(true), (1, 3));
 
         emulator.advance(b"noise\r\n");
@@ -1292,7 +1389,7 @@ mod tests {
     #[test]
     fn resize_drops_the_current_match() {
         let mut emulator = emulator_with(&["hit"]);
-        emulator.set_search("hit".to_string());
+        emulator.set_search("hit".to_string(), false).unwrap();
         emulator.step_search(true);
         assert!(emulator.snapshot().current_match.is_some());
 
@@ -1303,7 +1400,7 @@ mod tests {
     #[test]
     fn switching_to_the_alternate_screen_drops_the_current_match() {
         let mut emulator = emulator_with(&["hit", "b", "c", "d", "e", "f", "g"]);
-        emulator.set_search("hit".to_string());
+        emulator.set_search("hit".to_string(), false).unwrap();
         emulator.step_search(true);
         assert!(emulator.snapshot().current_match.is_some());
 
@@ -1314,7 +1411,7 @@ mod tests {
     #[test]
     fn wide_characters_do_not_break_a_match() {
         let mut emulator = emulator_with(&["x 日本語 y"]);
-        emulator.set_search("日本".to_string());
+        emulator.set_search("日本".to_string(), false).unwrap();
         let matches = emulator.snapshot().search_matches;
         assert_eq!(matches.len(), 1);
         // Two wide chars take four cells, starting after "x ".
@@ -1328,5 +1425,118 @@ mod tests {
         term.advance("日本".as_bytes());
         term.resize(0, 0);
         term.advance("日本".as_bytes());
+    }
+
+    fn columns_of(emulator: &TermEmulator) -> Vec<(usize, usize)> {
+        let matches = emulator.snapshot().search_matches;
+        let columns = matches.iter().map(|m| (m.start.column, m.end.column));
+        columns.collect()
+    }
+
+    fn search_pattern(emulator: &mut TermEmulator, pattern: &str) -> Result<usize, BadPattern> {
+        emulator.set_search(pattern.to_string(), true)
+    }
+
+    #[test]
+    fn a_pattern_is_searched_row_by_row() {
+        let mut emulator = emulator_with(&["error 12", "", "warn 3 error 456"]);
+        assert_eq!(search_pattern(&mut emulator, r"error \d+"), Ok(2));
+        assert_eq!(columns_of(&emulator), [(0, 7), (7, 15)]);
+        assert_eq!(emulator.step_search(true), (1, 2));
+        assert_eq!(emulator.step_search(true), (2, 2));
+        // The ends of the text, not of the row.
+        assert_eq!(search_pattern(&mut emulator, r"^error|\d$"), Ok(3));
+        assert_eq!(search_pattern(&mut emulator, ".*"), Ok(2));
+        assert_eq!(columns_of(&emulator), [(0, 7), (0, 15)]);
+        // The same text is no pattern without the switch.
+        assert_eq!(emulator.set_search(r"\d".into(), false), Ok(0));
+        assert_eq!(emulator.set_search(".".into(), false), Ok(0));
+    }
+
+    #[test]
+    fn empty_matches_of_a_pattern_are_skipped() {
+        let mut emulator = emulator_with(&["baab a"]);
+        assert_eq!(search_pattern(&mut emulator, "a*"), Ok(2));
+        assert_eq!(columns_of(&emulator), [(1, 2), (5, 5)]);
+        assert_eq!(search_pattern(&mut emulator, "x*|^"), Ok(0));
+        assert_eq!(search_pattern(&mut emulator, ""), Ok(0));
+        assert_eq!(emulator.step_search(true), (0, 0));
+    }
+
+    #[test]
+    fn a_pattern_finds_the_columns_of_wide_and_marked_characters() {
+        let mut emulator = emulator_with(&["x 日本語 y1", "cafe\u{301}s и\u{306}2"]);
+        assert_eq!(search_pattern(&mut emulator, r"本.|y\d"), Ok(2));
+        assert_eq!(columns_of(&emulator), [(4, 7), (9, 10)]);
+        assert_eq!(search_pattern(&mut emulator, r"f\w+s|\d$"), Ok(3));
+        assert_eq!(columns_of(&emulator), [(10, 10), (2, 4), (7, 7)]);
+        // A letter and its mark are one cell and one match, or stepping would stay on it.
+        assert_eq!(search_pattern(&mut emulator, r"[eи\u{301}\u{306}]"), Ok(2));
+        assert_eq!(emulator.step_search(true), (1, 2));
+        assert_eq!(emulator.step_search(true), (2, 2));
+    }
+
+    #[test]
+    fn an_uppercase_letter_makes_a_pattern_exact_unless_it_is_an_escape() {
+        let mut emulator = emulator_with(&["Error error"]);
+        for (pattern, count) in [
+            ("err", 2),
+            ("Err", 1),
+            ("[E]rr", 1),
+            (r"\Srr", 2),
+            (r"\Brror\b\W?", 2),
+            (r"\p{L}rr", 2),
+            (r"\PNrr", 2),
+            (r"\x{45}rr", 2),
+            (r"\x45rr", 2),
+            (r"\u0045rr", 2),
+            (r"\SrroR", 0),
+            (r"\\Error", 0),
+        ] {
+            assert_eq!(
+                search_pattern(&mut emulator, pattern),
+                Ok(count),
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bad_pattern_ends_the_search() {
+        let mut emulator = emulator_with(&["a(b"]);
+        for pattern in ["a(", "[", r"\", r"(\w{1000}){1000}"] {
+            assert_eq!(search_pattern(&mut emulator, "a"), Ok(1));
+            emulator.step_search(true);
+            assert_eq!(search_pattern(&mut emulator, pattern), Err(BadPattern));
+            let snapshot = emulator.snapshot();
+            assert!(snapshot.search_matches.is_empty() && snapshot.current_match.is_none());
+            assert_eq!(emulator.step_search(true), (0, 0));
+        }
+        assert_eq!(emulator.set_search("a(".into(), false), Ok(1));
+    }
+
+    #[test]
+    fn all_text_joins_wrapped_rows_and_leaves_the_selection_alone() {
+        let mut emulator = emulator_with(&[
+            "first",
+            "",
+            "a line longer than twenty cells",
+            "日本",
+            // Spaces that wrap onto the next row.
+            "end                         ",
+            "last   ",
+            "",
+        ]);
+        let anchor = GridPoint { line: 0, column: 0 };
+        let (left, right) = (SelectionSide::Left, SelectionSide::Right);
+        emulator.set_selection(SelectionType::Simple, anchor, left, anchor, right);
+        let selected = emulator.selection_to_string();
+        assert_eq!(
+            emulator.all_text(),
+            "first\n\na line longer than twenty cells\n日本\nend\nlast"
+        );
+        assert_eq!(emulator.selection_to_string(), selected);
+        assert!(selected.is_some());
+        assert_eq!(TermEmulator::new(4, 20).all_text(), "");
     }
 }

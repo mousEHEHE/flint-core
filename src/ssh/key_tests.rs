@@ -152,7 +152,7 @@ fn nothing_a_server_could_pick_before_is_gone() {
     fn names<T: AsRef<str>>(list: &[T]) -> Vec<String> {
         list.iter().map(|name| name.as_ref().to_string()).collect()
     }
-    let preferred = client_config().preferred;
+    let preferred = client_config(false).preferred;
 
     let host_keys = names(&preferred.key);
     assert_eq!(
@@ -200,9 +200,49 @@ fn nothing_a_server_could_pick_before_is_gone() {
 
 #[test]
 fn the_strongest_exchange_is_offered_first_and_sha1_last() {
-    let preferred = client_config().preferred;
+    let preferred = client_config(false).preferred;
     assert_eq!(preferred.kex[0].as_ref(), "mlkem768x25519-sha256");
     assert_eq!(preferred.key.last().unwrap().as_str(), "ssh-rsa");
     let macs: Vec<&str> = preferred.mac.iter().map(|mac| mac.as_ref()).collect();
     assert_eq!(macs[4..], ["hmac-sha1-etm@openssh.com", "hmac-sha1"]);
+}
+
+/// The old algorithms are compiled in for the hosts marked as old servers; no other host sees them.
+#[test]
+fn only_an_old_server_is_offered_the_old_algorithms() {
+    fn names<T: AsRef<str>>(list: &[T]) -> Vec<String> {
+        list.iter().map(|name| name.as_ref().to_string()).collect()
+    }
+    let modern = client_config(false).preferred;
+    let kex = [
+        "mlkem768x25519-sha256",
+        "curve25519-sha256",
+        "curve25519-sha256@libssh.org",
+        "diffie-hellman-group16-sha512",
+        "diffie-hellman-group14-sha256",
+        "diffie-hellman-group-exchange-sha256",
+        "ext-info-c",
+        "kex-strict-c-v00@openssh.com",
+    ];
+    let ciphers = [
+        "chacha20-poly1305@openssh.com",
+        "aes256-gcm@openssh.com",
+        "aes256-ctr",
+        "aes192-ctr",
+        "aes128-ctr",
+    ];
+    assert_eq!(names(&modern.kex), kex);
+    assert_eq!(names(&modern.cipher), ciphers);
+
+    let legacy = client_config(true).preferred;
+    let old_kex = [
+        "diffie-hellman-group14-sha1",
+        "diffie-hellman-group-exchange-sha1",
+        "diffie-hellman-group1-sha1",
+    ];
+    let old_ciphers = ["aes256-cbc", "aes192-cbc", "aes128-cbc", "3des-cbc"];
+    assert_eq!(names(&legacy.kex), [&kex[..], &old_kex].concat());
+    assert_eq!(names(&legacy.cipher), [&ciphers[..], &old_ciphers].concat());
+    assert_eq!(names(&legacy.key), names(&modern.key));
+    assert_eq!(names(&legacy.mac), names(&modern.mac));
 }

@@ -50,6 +50,8 @@ fn host(label: &str) -> ServerEntry {
         totp: Some("CODES".into()),
         is_tmux: true,
         had_extras: false,
+        is_legacy: true,
+        had_legacy: false,
         created_at: 7,
         updated_at: 7,
     }
@@ -208,8 +210,8 @@ fn an_import_into_an_empty_vault_brings_everything_under_new_ids() {
     assert_eq!(script(web).as_deref(), Some("uptime"));
     assert_eq!(script(gate).as_deref(), Some("w"));
 
-    let options = (web.color, web.totp.as_deref(), web.is_tmux);
-    assert_eq!(options, (Some(3), Some("CODES"), true));
+    let options = (web.color, web.totp.as_deref(), web.is_tmux, web.is_legacy);
+    assert_eq!(options, (Some(3), Some("CODES"), true, true));
     // As from an ssh config: the command is kept, and nothing opens a port by itself.
     assert_eq!(web.proxy_command.as_deref(), Some("nc %h %p"));
     assert!(!web.forwards[0].auto_start && !web.forward_agent);

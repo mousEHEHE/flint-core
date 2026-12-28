@@ -331,6 +331,8 @@ mod tests {
             totp: None,
             is_tmux: false,
             had_extras: false,
+            is_legacy: false,
+            had_legacy: false,
             forward_agent: false,
             id: uuid::Uuid::new_v4(),
             label: label.into(),

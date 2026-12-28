@@ -623,7 +623,7 @@ impl VaultManager {
             .ok_or(VaultError::EntryNotFound(entry.id))?;
         self.check_jump_link(entry.id, entry.jump_host)?;
         self.drop_team_secret(&mut entry);
-        entry.had_extras |= self.payload.entries[pos].knows_extras();
+        entry.mark_cleared_since(&self.payload.entries[pos]);
         let id = entry.id;
         let key_id = match &entry.auth {
             AuthMethod::PrivateKey { key_id } => Some(*key_id),
@@ -1715,6 +1715,8 @@ mod tests {
             totp: None,
             is_tmux: false,
             had_extras: false,
+            is_legacy: false,
+            had_legacy: false,
             forward_agent: false,
             id: Uuid::new_v4(),
             label: "Prod web server".into(),

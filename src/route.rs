@@ -166,6 +166,7 @@ fn hop(vault: &VaultManager, entry: &ServerEntry, credential: AuthCredential) ->
         expected_host_key: entry.host_key_fingerprint.clone(),
         totp: code_secret(vault, entry),
         forward_agent: entry.forward_agent,
+        is_legacy: entry.is_legacy,
     }
 }
 
