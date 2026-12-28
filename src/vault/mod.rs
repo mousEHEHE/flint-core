@@ -5,6 +5,7 @@ pub mod format;
 
 pub(crate) mod crypto;
 pub mod memory;
+pub mod paused_transfers;
 pub mod recovery;
 pub(crate) mod storage;
 pub mod sync;
@@ -56,11 +57,12 @@ pub fn default_vault_path() -> Result<PathBuf, VaultError> {
         })
 }
 
-/// Remove the vault file and the temporary file a broken save may have left
-/// next to it. Files that are already gone are not an error.
+/// Remove the vault file, the paused transfers and the temporary files a broken
+/// save may have left next to them. Files that are already gone are not an error.
 pub fn delete_vault_files(path: &Path) -> Result<(), VaultError> {
     // The vault itself last: after any error it is still there, so the
     // caller can keep the open vault without writing a deleted one back.
+    paused_transfers::remove_file(&paused_transfers::path_beside(path))?;
     remove_file_if_present(&storage::tmp_path(path))?;
     remove_file_if_present(path)?;
     Ok(())
@@ -3178,18 +3180,19 @@ JVQYXRijgS2+lOHD3S41AAAAAAECAwQF
     }
 
     #[test]
-    fn deleting_a_vault_removes_its_tmp_file_too() {
+    fn deleting_a_vault_removes_the_files_beside_it_too() {
         let dir = tempdir().unwrap();
         let vault_path = dir.path().join("vault.bin");
-        let tmp_path = dir.path().join("vault.bin.tmp");
+        let others = ["vault.bin.tmp", "transfers.bin", "transfers.bin.tmp"];
         let (vm, _) = VaultManager::create_with_params(&vault_path, &pw("pw"), fast_kdf()).unwrap();
         vm.lock();
-        std::fs::write(&tmp_path, b"left by a save that did not finish").unwrap();
+        for name in others {
+            std::fs::write(dir.path().join(name), b"left by a save that did not finish").unwrap();
+        }
 
         delete_vault_files(&vault_path).unwrap();
 
-        assert!(!vault_path.exists());
-        assert!(!tmp_path.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

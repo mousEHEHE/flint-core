@@ -19,7 +19,7 @@ use crate::session_log::SessionLog;
 use crate::shell::{run_shell, ShellHandle};
 use crate::tmux::TmuxStart;
 use crate::totp::{prompt_kind, PromptKind, TotpSecret};
-use crate::transfer_resume::{PartRecord, SourceStamp, TransferCheckpoint};
+use crate::transfer_resume::{PartRecord, SourceStamp, TargetStamp, TransferCheckpoint};
 
 /// Max directory listings in flight at once for [`SftpHandle::read_dir_batch`].
 /// Overlapping them hides per-request latency without flooding the server.
@@ -507,6 +507,13 @@ pub enum TransferOutcome {
 #[derive(Debug, thiserror::Error)]
 #[error("transfer canceled")]
 struct TransferCanceled;
+
+/// Found before a stopped transfer goes on; its part file stays for another try.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "a file with this name has appeared or changed there since the transfer began; rename or move it, then try again"
+)]
+struct TargetChanged;
 
 /// A piece of a file copied between servers. A channel that closes before `End`
 /// means the source is gone, so a cut-off file is never taken for a whole one.
@@ -2484,13 +2491,20 @@ fn log_transfer_task_end(joined: Result<(), tokio::task::JoinError>) {
 }
 
 /// The place a transfer writes to.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum TransferTarget {
     Local(std::path::PathBuf),
     Remote(String),
 }
 
 impl TransferTarget {
+    pub(crate) fn is_part_file(&self) -> bool {
+        match self {
+            Self::Local(path) => path.to_string_lossy().ends_with(PART_SUFFIX),
+            Self::Remote(path) => path.ends_with(PART_SUFFIX),
+        }
+    }
+
     /// True when the two write the same path, or one writes inside a folder
     /// the other writes.
     fn overlaps(&self, other: &Self) -> bool {
@@ -2708,7 +2722,8 @@ async fn report_tracked_transfer(
     }
 }
 
-/// Keep the part file of a stopped transfer only after a pause or a lost connection.
+/// Keep the part file of a stopped transfer only after a pause or a lost connection, or when another
+/// file is in the way.
 async fn settle_part(sftp: &SftpSession, track: &TransferTrack, result: &anyhow::Result<usize>) {
     let (Some(checkpoint), Err(error)) = (&track.checkpoint, result) else {
         return;
@@ -2716,7 +2731,7 @@ async fn settle_part(sftp: &SftpSession, track: &TransferTrack, result: &anyhow:
     let is_kept = if error.is::<TransferCanceled>() {
         track.is_pausing()
     } else {
-        is_link_lost(sftp, error).await
+        error.is::<TargetChanged>() || is_link_lost(sftp, error).await
     };
     if !is_kept {
         discard_part(sftp, checkpoint).await;
@@ -4054,7 +4069,18 @@ async fn resume_download(
     let Some(record) = checkpoint.part() else {
         return Ok(false);
     };
-    let target = local_write_target(local).await?;
+    let target = match local_write_target(local).await {
+        Ok(target) => target,
+        Err(e) => {
+            tracing::warn!(remote, %e, "the download cannot go on");
+            return Err(anyhow::Error::new(TargetChanged));
+        }
+    };
+    // First of all: starting over would replace that file too.
+    let target_now = TransferTarget::Local(target.path.clone());
+    if record.would_lose(&target_now, target.stamp) {
+        return Err(anyhow::Error::new(TargetChanged));
+    }
     let TransferTarget::Local(part) = &record.part else {
         return Ok(false);
     };
@@ -4064,7 +4090,7 @@ async fn resume_download(
         .filter(|meta| meta.is_file())
         .map(|meta| meta.len());
     if Some(record.stamp) != stamp
-        || record.target != TransferTarget::Local(target.path.clone())
+        || record.target != target_now
         || part_len.is_none_or(|len| len < record.min_len)
     {
         tracing::info!(remote, "the download cannot go on, starting over");
@@ -4204,6 +4230,9 @@ async fn download_dir(
 
     // One reporter for all files, so the UI sees one figure for the folder.
     let total_bytes: u64 = files.iter().map(|f| f.size).sum();
+    if let Some(checkpoint) = checkpoint {
+        checkpoint.note_folder_size(total_bytes);
+    }
     let reporter = events
         .map(|tx| TransferReporter::new(tx, track.map(|t| t.id), base_name(remote), total_bytes));
     let reporter = reporter.as_ref();
@@ -4309,6 +4338,7 @@ struct LocalTarget {
     path: std::path::PathBuf,
     /// Permissions of the file being replaced; `None` when there is none.
     permissions: Option<std::fs::Permissions>,
+    stamp: Option<TargetStamp>,
 }
 
 /// A link is followed, so the download lands in the file it points at and the
@@ -4329,6 +4359,7 @@ async fn local_write_target(local: &std::path::Path) -> anyhow::Result<LocalTarg
         return Ok(LocalTarget {
             path,
             permissions: None,
+            stamp: None,
         });
     };
     if !meta.is_file() {
@@ -4341,6 +4372,7 @@ async fn local_write_target(local: &std::path::Path) -> anyhow::Result<LocalTarg
     Ok(LocalTarget {
         path,
         permissions: Some(meta.permissions()),
+        stamp: Some(TargetStamp::local(&meta)),
     })
 }
 
@@ -4436,8 +4468,9 @@ async fn write_local_target<R: tokio::io::AsyncRead + Unpin>(
             true => std::iter::once(0..stamp.size).collect(),
             false => ranges.iter().map(|(_, range)| range.clone()).collect(),
         };
+        let replaces = target.stamp;
         let [target, part] = [&target.path, &part].map(|p| TransferTarget::Local(p.clone()));
-        checkpoint.begin_part(PartRecord::new(stamp, target, part, missing));
+        checkpoint.begin_part(PartRecord::new(stamp, target, replaces, part, missing));
     }
     copy_remote_to_local(source, ranges, part_file, &part, reporter, track).await?;
     if let Some((checkpoint, _)) = resumable {
@@ -4929,6 +4962,9 @@ async fn upload_dir(
         checkpoint.begin_folder();
     }
     let plan = plan_folder_upload(local, remote, track).await?;
+    if let Some(checkpoint) = track.and_then(|t| t.checkpoint.as_ref()) {
+        checkpoint.note_folder_size(plan.total_bytes);
+    }
     send_plan(
         sftp,
         plan,
@@ -5194,6 +5230,7 @@ struct RemoteTarget {
     /// A regular file is already there and gets replaced.
     is_existing: bool,
     size: Option<u64>,
+    stamp: Option<TargetStamp>,
     permissions: Option<u32>,
     /// (uid, gid) of the file being replaced.
     owner: Option<(u32, u32)>,
@@ -5216,12 +5253,16 @@ async fn remote_write_plan(sftp: &SftpSession, remote: &str) -> anyhow::Result<R
             path,
             is_existing: false,
             size: None,
+            stamp: None,
             permissions: None,
             owner: None,
         })
     };
-    let Ok(link_meta) = sftp.symlink_metadata(remote).await else {
-        return Ok(new_file(remote.to_string()));
+    let link_meta = match sftp.symlink_metadata(remote).await {
+        Ok(meta) => meta,
+        Err(e) if is_server_answer(&e) => return Ok(new_file(remote.to_string())),
+        // Says nothing about what is there.
+        Err(e) => return Err(e.into()),
     };
     let (path, meta) = if link_meta.file_type() == FileType::Symlink {
         let Ok(path) = sftp.canonicalize(remote).await else {
@@ -5254,6 +5295,7 @@ async fn remote_write_plan(sftp: &SftpSession, remote: &str) -> anyhow::Result<R
         path,
         is_existing: true,
         size: meta.size,
+        stamp: Some(TargetStamp::remote(meta.size, meta.mtime)),
         permissions: meta.permissions,
         owner: meta.uid.zip(meta.gid),
     }))
@@ -5301,11 +5343,18 @@ async fn upload_from(
     track: Option<&TransferTrack>,
 ) -> anyhow::Result<()> {
     let checkpoint = track.and_then(|t| t.checkpoint.as_ref());
-    match remote_write_plan(sftp, remote).await? {
+    // A part is only made for a plain file or a free name, so anything else has come since.
+    let has_part = checkpoint.is_some_and(|c| c.part().is_some());
+    let plan = match remote_write_plan(sftp, remote).await {
+        Err(e) if has_part && !is_link_lost(sftp, &e).await => {
+            tracing::warn!(remote, %e, "the upload cannot go on");
+            return Err(anyhow::Error::new(TargetChanged));
+        }
+        plan => plan?,
+    };
+    match plan {
+        RemoteWrite::InPlace(_) if has_part => Err(anyhow::Error::new(TargetChanged)),
         RemoteWrite::InPlace(path) => {
-            if let Some(checkpoint) = checkpoint {
-                discard_part(sftp, checkpoint).await;
-            }
             let track = track.map(TransferTrack::without_pause);
             let remote_file = sftp.create(path.as_str()).await?;
             copy_to_remote(source, remote_file, 0, reporter, track.as_ref())
@@ -5339,10 +5388,15 @@ async fn resume_upload(
     let Some(record) = checkpoint.part() else {
         return Ok(false);
     };
+    // First of all: starting over would replace that file too.
+    let target_now = TransferTarget::Remote(target.path.clone());
+    if record.would_lose(&target_now, target.stamp) {
+        return Err(anyhow::Error::new(TargetChanged));
+    }
     let TransferTarget::Remote(part) = &record.part else {
         return Ok(false);
     };
-    if Some(record.stamp) != stamp || record.target != TransferTarget::Remote(target.path.clone()) {
+    if Some(record.stamp) != stamp || record.target != target_now {
         tracing::info!(remote = %target.path, "the upload cannot go on, starting over");
         return Ok(false);
     }
@@ -5464,9 +5518,10 @@ async fn upload_via_part(
         return upload_in_place(sftp, source, target, reporter, track).await;
     }
     if let Some((checkpoint, stamp)) = resumable {
+        let replaces = target.stamp;
         let [target, part] = [&target.path, &part].map(|p| TransferTarget::Remote(p.clone()));
         let missing = std::iter::once(0..stamp.size).collect();
-        checkpoint.begin_part(PartRecord::new(stamp, target, part, missing));
+        checkpoint.begin_part(PartRecord::new(stamp, target, replaces, part, missing));
         copy_to_remote(source, part_file, 0, reporter, track).await?;
         if checkpoint.take_part().is_none() {
             return Err(anyhow::Error::new(TransferCanceled));

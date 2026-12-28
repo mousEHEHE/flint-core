@@ -332,6 +332,7 @@ async fn a_download_stopped_exactly_at_the_border_of_a_range_goes_on() {
         fixture.checkpoint.begin_part(PartRecord::new(
             SourceStamp::remote(Some(BIG as u64), Some(1_700_000_000)).unwrap(),
             target,
+            None,
             part,
             ranges.clone(),
         ));
@@ -690,7 +691,9 @@ async fn a_paused_folder_copies_only_what_is_left() {
         std::fs::write(from.join(changed), new_bytes).unwrap();
         std::fs::remove_file(to.join(removed)).unwrap();
 
-        let checkpoint = checkpoint.detach();
+        // As after a new start of the app.
+        let checkpoint = TransferCheckpoint::restore(checkpoint.save());
+        assert_eq!(checkpoint.progress(), (finished, total));
         let (result, bytes, ticks) = run(&checkpoint, Plan::default()).await;
         result.unwrap();
         assert_same_tree(&from, &to, &files);
@@ -813,4 +816,139 @@ async fn a_handle_pauses_resumes_and_cancels() {
             }
         })
         .await;
+}
+
+/// The app quits and starts again: only the sealed file and the part file are left.
+#[tokio::test]
+async fn a_transfer_goes_on_after_the_app_was_closed() {
+    use crate::vault::format::KdfParams;
+    use crate::vault::paused_transfers::PausedTransfer;
+    use crate::vault::VaultManager;
+
+    if sftp_server().is_none() {
+        return;
+    }
+    for way in [Way::Down, Way::Up] {
+        for is_running in [false, true] {
+            let mut fixture = Fixture::new(way, &content(BIG, 5));
+            let vault_path = fixture.dir.path().join("vault.bin");
+            let password = secrecy::SecretString::new("pw".into());
+            let kdf = KdfParams {
+                m_cost: 256,
+                t_cost: 1,
+                p_cost: 1,
+            };
+            let (vault, _) = VaultManager::create_with_params(&vault_path, &password, kdf).unwrap();
+
+            let quit = |checkpoint: &TransferCheckpoint| {
+                let last = checkpoint.detach();
+                let paused = PausedTransfer {
+                    host: uuid::Uuid::new_v4(),
+                    is_upload: way == Way::Up,
+                    source_path: String::new(),
+                    target_dir: String::new(),
+                    name: String::new(),
+                    checkpoint: last.save(),
+                };
+                vault.paused_transfers_file().save(&[&paused]).unwrap();
+                last.leave_part();
+            };
+            if is_running {
+                let running = fixture.checkpoint.clone();
+                let quit_midway = async {
+                    while running.progress().0 == 0 {
+                        tokio::time::sleep(Duration::from_micros(200)).await;
+                    }
+                    quit(&running);
+                };
+                let (ended, ()) = tokio::join!(fixture.run(Plan::default()), quit_midway);
+                ended.unwrap().0.unwrap_err();
+            } else {
+                let pause = Plan {
+                    pause_at: Some((12, fixture.checkpoint.clone())),
+                    ..Plan::default()
+                };
+                fixture.run(pause).await.unwrap().0.unwrap_err();
+                quit(&fixture.checkpoint);
+            }
+            fixture.checkpoint = TransferCheckpoint::default();
+            vault.lock();
+            assert_eq!(fixture.parts().len(), 1, "{way:?}, running: {is_running}");
+
+            let vault = VaultManager::unlock_with_password(&vault_path, &password).unwrap();
+            let paused = vault.paused_transfers_file().load().remove(0);
+            fixture.checkpoint = TransferCheckpoint::restore(paused.checkpoint);
+            let (done, total) = fixture.checkpoint.progress();
+            assert!(done > 0 && total == BIG as u64);
+            let bytes = fixture.finish().await;
+            fixture.assert_whole("after a new start");
+            // Every packet has a head.
+            assert!(
+                bytes < total - done + 100_000,
+                "{bytes} for {}",
+                total - done
+            );
+        }
+    }
+}
+
+/// Days may pass before a transfer goes on, and somebody may have used its name since.
+#[tokio::test]
+async fn a_resumed_transfer_replaces_only_the_file_that_was_there_from_the_start() {
+    if sftp_server().is_none() {
+        return;
+    }
+    let write_old = |fixture: &Fixture, bytes: &[u8], secs: u64| {
+        std::fs::write(fixture.target(), bytes).unwrap();
+        set_mtime(&fixture.target(), secs);
+    };
+    for way in [Way::Down, Way::Up] {
+        for had_target in [false, true] {
+            let case = format!("{way:?}, had a target: {had_target}");
+            let paused = async || {
+                let mut fixture = Fixture::new(way, &content(BIG, 5));
+                if had_target {
+                    write_old(&fixture, b"first", 1_600_000_000);
+                }
+                let pause = Plan {
+                    pause_at: Some((12, fixture.checkpoint.clone())),
+                    ..Plan::default()
+                };
+                fixture.run(pause).await.unwrap().0.unwrap_err();
+                fixture.resume_later();
+                fixture
+            };
+
+            let mut fixture = paused().await;
+            fixture.finish().await;
+            fixture.assert_whole(&case);
+
+            let mut fixture = paused().await;
+            // The same size, so only the time tells.
+            write_old(&fixture, b"other", 1_600_000_009);
+            // With a changed source it would start over, which must not replace the file either.
+            for source_time in [1_700_000_005, 1_700_000_000] {
+                set_mtime(&fixture.source(), source_time);
+                let (result, _) = fixture.run(Plan::default()).await.unwrap();
+                assert!(result.unwrap_err().is::<TargetChanged>(), "{case}");
+                assert_eq!(std::fs::read(fixture.target()).unwrap(), b"other");
+                assert_eq!(fixture.parts().len(), 1, "{case}");
+            }
+
+            std::fs::remove_file(fixture.target()).unwrap();
+            std::fs::create_dir(fixture.target()).unwrap();
+            let (result, _) = fixture.run(Plan::default()).await.unwrap();
+            assert!(result.unwrap_err().is::<TargetChanged>(), "{case}");
+            assert_eq!(fixture.parts().len(), 1, "{case}");
+
+            std::fs::remove_dir(fixture.target()).unwrap();
+            let (done, total) = fixture.checkpoint.progress();
+            let bytes = fixture.finish().await;
+            fixture.assert_whole(&case);
+            assert!(
+                done > 0 && bytes < total - done + 100_000,
+                "{case}: {bytes}"
+            );
+        }
+    }
 }

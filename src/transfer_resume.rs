@@ -1,13 +1,15 @@
-//! What a stopped transfer needs to go on where it was. Kept in memory only.
+//! What a stopped transfer needs to go on where it was. In memory, or as a [`SavedCheckpoint`].
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use serde::{Deserialize, Serialize};
+
 use crate::ssh::{CancelFlag, TransferTarget};
 
 /// Tells whether a source file is still the one the transfer began with.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct SourceStamp {
     pub(crate) size: u64,
     mtime_nanos: u128,
@@ -33,11 +35,36 @@ impl SourceStamp {
     }
 }
 
+/// A file that a transfer will replace. What the server does not say is `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct TargetStamp {
+    size: Option<u64>,
+    mtime_nanos: Option<u128>,
+}
+
+impl TargetStamp {
+    pub(crate) fn remote(size: Option<u64>, mtime: Option<u32>) -> Self {
+        Self {
+            size,
+            mtime_nanos: SourceStamp::remote(Some(0), mtime).map(|stamp| stamp.mtime_nanos),
+        }
+    }
+
+    pub(crate) fn local(meta: &std::fs::Metadata) -> Self {
+        Self {
+            size: Some(meta.len()),
+            mtime_nanos: SourceStamp::local(meta).map(|stamp| stamp.mtime_nanos),
+        }
+    }
+}
+
 /// The part file of a transfer of one file, and how much of it is certain.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct PartRecord {
     pub(crate) stamp: SourceStamp,
     pub(crate) target: TransferTarget,
+    /// What stood at the target when the part began.
+    replaces: Option<TargetStamp>,
     pub(crate) part: TransferTarget,
     /// What is still missing. A range starts later as its bytes arrive.
     missing: Vec<std::ops::Range<u64>>,
@@ -49,16 +76,23 @@ impl PartRecord {
     pub(crate) fn new(
         stamp: SourceStamp,
         target: TransferTarget,
+        replaces: Option<TargetStamp>,
         part: TransferTarget,
         missing: Vec<std::ops::Range<u64>>,
     ) -> Self {
         Self {
             stamp,
             target,
+            replaces,
             part,
             missing,
             min_len: 0,
         }
+    }
+
+    /// True when `now` stands at `target` and is not the file the transfer was to replace.
+    pub(crate) fn would_lose(&self, target: &TransferTarget, now: Option<TargetStamp>) -> bool {
+        now.is_some() && (now != self.replaces || *target != self.target)
     }
 
     pub(crate) fn missing(&self) -> Vec<std::ops::Range<u64>> {
@@ -79,10 +113,21 @@ impl PartRecord {
     }
 }
 
+/// A checkpoint as plain data, for the next start of the app. Unlike the checkpoint it owns no file.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SavedCheckpoint {
+    part: Option<PartRecord>,
+    is_folder: bool,
+    folder_size: u64,
+    finished: HashMap<String, SourceStamp>,
+}
+
 #[derive(Default)]
 struct State {
     part: Option<PartRecord>,
     is_folder: bool,
+    /// All files of the folder together, 0 until they are counted.
+    folder_size: u64,
     /// Source files of a folder that arrived whole, by path.
     finished: HashMap<String, SourceStamp>,
 }
@@ -134,6 +179,46 @@ impl TransferCheckpoint {
         state.part.is_some() || !state.finished.is_empty()
     }
 
+    /// Bytes that arrived, and all of them (0 when not known).
+    pub fn progress(&self) -> (u64, u64) {
+        let state = self.state();
+        if let Some(record) = &state.part {
+            return (record.done(), record.stamp.size);
+        }
+        let finished = state.finished.values().map(|stamp| stamp.size).sum();
+        (finished, state.folder_size)
+    }
+
+    pub fn save(&self) -> SavedCheckpoint {
+        let state = self.state();
+        SavedCheckpoint {
+            part: state.part.clone(),
+            is_folder: state.is_folder,
+            folder_size: state.folder_size,
+            finished: state.finished.clone(),
+        }
+    }
+
+    /// The part file belongs to the new checkpoint and goes away with it.
+    pub fn restore(saved: SavedCheckpoint) -> Self {
+        // It may be deleted later, so it must be a file that a transfer made.
+        let part = saved.part.filter(|record| record.part.is_part_file());
+        Self {
+            pause: CancelFlag::default(),
+            state: Arc::new(Mutex::new(State {
+                part,
+                is_folder: saved.is_folder,
+                folder_size: saved.folder_size,
+                finished: saved.finished,
+            })),
+        }
+    }
+
+    /// The part file stays where it is, for the next start of the app.
+    pub fn leave_part(&self) {
+        self.state().part = None;
+    }
+
     /// Hand the progress to a new checkpoint. A worker that still holds the old one stops, and can no
     /// longer record, publish or remove anything.
     pub fn detach(&self) -> Self {
@@ -182,6 +267,10 @@ impl TransferCheckpoint {
         self.state().is_folder = true;
     }
 
+    pub(crate) fn note_folder_size(&self, size: u64) {
+        self.state().folder_size = size;
+    }
+
     pub(crate) fn note_finished(&self, source: String, stamp: SourceStamp) {
         self.state().finished.insert(source, stamp);
     }
@@ -200,6 +289,7 @@ mod tests {
         PartRecord::new(
             SourceStamp::remote(Some(100), Some(5)).unwrap(),
             TransferTarget::Local(part.with_extension("done")),
+            None,
             TransferTarget::Local(part),
             vec![0..50, 50..100],
         )
@@ -258,6 +348,21 @@ mod tests {
         assert!(path.exists());
         drop(of_the_worker);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_restored_checkpoint_takes_only_part_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "not a part").unwrap();
+        let checkpoint = TransferCheckpoint::default();
+        checkpoint.begin_part(record(path.clone()));
+        let saved = checkpoint.save();
+        checkpoint.leave_part();
+        let restored = TransferCheckpoint::restore(saved);
+        assert!(!restored.can_resume());
+        drop((checkpoint, restored));
+        assert!(path.exists());
     }
 
     #[test]
