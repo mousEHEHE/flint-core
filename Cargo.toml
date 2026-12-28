@@ -18,7 +18,7 @@ russh = { version = "=0.67.1", default-features = false, features = [
     "ring", "flate2", "cipher-aes-gcm", "cipher-aes-ctr", "kex-dh", "kex-mlkem",
     "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1", "cipher-aes-cbc", "cipher-3des",
 ] }
-russh-sftp = "2"
+russh-sftp = "2.4"
 alacritty_terminal = "0.26"
 regex = "1"
 tokio = { version = "1", features = ["rt", "macros", "fs", "io-util", "net", "process", "sync", "time"] }
@@ -26,6 +26,7 @@ tokio-socks = "0.5"
 base64 = "0.22"
 async-channel = "2"
 futures = "0.3"
+encoding_rs = "0.8"
 
 # vault
 argon2 = "0.5"

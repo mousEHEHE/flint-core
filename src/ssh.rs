@@ -17,9 +17,12 @@ use crate::forward::{ForwardMsg, RunningForward};
 use crate::local_time::date_and_minute;
 use crate::session_log::SessionLog;
 use crate::shell::{run_shell, ShellHandle};
+use crate::text_encoding::TextEncoding;
 use crate::tmux::TmuxStart;
 use crate::totp::{prompt_kind, PromptKind, TotpSecret};
 use crate::transfer_resume::{PartRecord, SourceStamp, TargetStamp, TransferCheckpoint};
+
+mod shell_files;
 
 /// Max directory listings in flight at once for [`SftpHandle::read_dir_batch`].
 /// Overlapping them hides per-request latency without flooding the server.
@@ -59,6 +62,9 @@ const FORWARD_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Limit on opening a `direct-tcpip` channel for -L/-D. It blocks the select loop
 /// too (no shell, SFTP or disconnect is served), so a dead target must fail fast.
 const FORWARD_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Limit on the answer to the request for SFTP.
+const SUBSYSTEM_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// SFTP transfer chunk. russh-sftp caps one READ/WRITE at ~255 KiB and splits
 /// larger ones, so this is about one maximal request per loop.
@@ -245,6 +251,8 @@ pub struct SshHop {
     pub forward_agent: bool,
     /// Offer this machine the old algorithms too.
     pub is_legacy: bool,
+    /// Only the target's counts. `None` is UTF-8.
+    pub text_encoding: Option<TextEncoding>,
 }
 
 /// Zero or more bastions, then the target. Only the first hop is reached over
@@ -1472,6 +1480,7 @@ async fn run_connection(
         }
     };
     let forward_agent = route.target.forward_agent;
+    let encoding = route.target.text_encoding;
     // Credentials must not outlive authentication.
     drop(route);
     let ConnectedChain {
@@ -1519,16 +1528,18 @@ async fn run_connection(
                         let handle = handle.clone();
                         tokio::task::spawn_local(async move {
                             let shell =
-                                open_shell_channel(&handle, rows, cols, forward_agent, log).await;
+                                open_shell_channel(&handle, rows, cols, forward_agent, log, encoding)
+                                    .await;
                             let _ = reply.send(shell);
                         });
                     }
                     SshCmd::OpenTmuxShell { rows, cols, session, log, reply } => {
                         let handle = handle.clone();
                         tokio::task::spawn_local(async move {
-                            let shell =
-                                open_tmux_channel(&handle, rows, cols, forward_agent, &session, log)
-                                    .await;
+                            let shell = open_tmux_channel(
+                                &handle, rows, cols, forward_agent, &session, log, encoding,
+                            )
+                            .await;
                             let _ = reply.send(shell);
                         });
                     }
@@ -1853,22 +1864,74 @@ fn match_inbound<'a>(
 }
 
 async fn open_sftp_channel(
-    handle: &client::Handle<ClientHandler>,
+    handle: &std::rc::Rc<client::Handle<ClientHandler>>,
     connection: async_channel::WeakSender<SshCmd>,
 ) -> Result<(SftpHandle, String), SshError> {
-    let channel = handle
-        .channel_open_session()
-        .await
-        .map_err(|e| SshError::ChannelOpen(e.to_string()))?;
-    channel
-        .request_subsystem(true, "sftp")
-        .await
-        .map_err(|e| SshError::ChannelOpen(e.to_string()))?;
-    let (sftp, home_dir) = start_sftp(channel.into_stream()).await?;
+    let started = match open_sftp_subsystem(handle).await? {
+        Some(started) => Some(started),
+        None => shell_files::open(handle.clone()).await,
+    };
+    let (sftp, home_dir) =
+        started.ok_or_else(|| SshError::SftpInit("the server has no SFTP".to_string()))?;
     let (sftp_handle, worker) = serve_sftp(sftp, connection);
     // SftpSession may not be Send; this runtime is single-threaded.
     tokio::task::spawn_local(worker);
     Ok((sftp_handle, home_dir))
+}
+
+/// `None` when the server refuses SFTP, or has no program for it and closes the channel.
+async fn open_sftp_subsystem(
+    handle: &client::Handle<ClientHandler>,
+) -> Result<Option<(SftpSession, String)>, SshError> {
+    use tokio::io::AsyncReadExt as _;
+
+    let open_error = |e: russh::Error| SshError::ChannelOpen(e.to_string());
+    let mut channel = handle.channel_open_session().await.map_err(open_error)?;
+    let request = channel.request_subsystem(true, "sftp").await;
+    request.map_err(open_error)?;
+    let is_accepted = tokio::time::timeout(SUBSYSTEM_TIMEOUT, is_request_accepted(&mut channel));
+    if !is_accepted
+        .await
+        .map_err(|_| SshError::SftpInit("Timeout".to_string()))?
+    {
+        let _ = channel.close().await;
+        return Ok(None);
+    }
+    let (ended_tx, ended_rx) = tokio::sync::oneshot::channel();
+    let (reader, writer) = tokio::io::split(channel.into_stream());
+    let stream = tokio::io::join(reader.chain(EndSignal(Some(ended_tx))), writer);
+    // The SFTP client itself does not see that the stream ended, and would time out.
+    tokio::select! {
+        started = start_sftp(stream) => started.map(Some),
+        Ok(()) = ended_rx => Ok(None),
+    }
+}
+
+/// The stream of a channel skips the answer to a request, so it is read before that.
+async fn is_request_accepted(channel: &mut Channel<client::Msg>) -> bool {
+    loop {
+        match channel.wait().await {
+            Some(ChannelMsg::Success) => return true,
+            Some(ChannelMsg::Failure | ChannelMsg::Eof | ChannelMsg::Close) | None => return false,
+            Some(_) => {}
+        }
+    }
+}
+
+/// Stands behind a stream and tells when it has been read to its end.
+struct EndSignal(Option<tokio::sync::oneshot::Sender<()>>);
+
+impl tokio::io::AsyncRead for EndSignal {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if let Some(ended) = self.0.take() {
+            let _ = ended.send(());
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
 }
 
 /// The session on an open stream, and the folder it starts in.
@@ -1985,7 +2048,13 @@ fn client_config(is_legacy: bool) -> client::Config {
 
 /// As OpenSSH sends them. Without IUTF8 the server's line editor (`cat`, `read`, a sudo prompt)
 /// deletes one byte of a Cyrillic letter. A server that does not know a mode skips it.
-const PTY_MODES: [(russh::Pty, u32); 2] = [(russh::Pty::VERASE, 0x7f), (russh::Pty::IUTF8, 1)];
+fn pty_modes(encoding: Option<TextEncoding>) -> [(russh::Pty, u32); 2] {
+    let is_utf8 = encoding.is_none();
+    [
+        (russh::Pty::VERASE, 0x7f),
+        (russh::Pty::IUTF8, is_utf8.into()),
+    ]
+}
 
 async fn open_shell_channel(
     handle: &client::Handle<ClientHandler>,
@@ -1993,17 +2062,20 @@ async fn open_shell_channel(
     cols: u16,
     forward_agent: bool,
     log: Option<SessionLog>,
+    encoding: Option<TextEncoding>,
 ) -> Result<ShellHandle, SshError> {
-    let channel = open_pty_channel(handle, rows, cols, forward_agent).await?;
+    let channel = open_pty_channel(handle, rows, cols, forward_agent, encoding).await?;
     channel
         .request_shell(true)
         .await
         .map_err(|e| SshError::ShellOpen(e.to_string()))?;
     tracing::info!(rows, cols, "shell channel opened");
-    Ok(start_shell_worker(channel, rows, cols, Vec::new(), log))
+    let shell = start_shell_worker(channel, rows, cols, Vec::new(), log, encoding);
+    Ok(shell)
 }
 
-/// A shell in a tmux session, or a normal one when the host does not start tmux.
+/// A shell in a tmux session, or a normal one when the host does not start tmux. tmux itself
+/// speaks only UTF-8, so `encoding` is for the normal one.
 async fn open_tmux_channel(
     handle: &client::Handle<ClientHandler>,
     rows: u16,
@@ -2011,12 +2083,14 @@ async fn open_tmux_channel(
     forward_agent: bool,
     session: &str,
     log: Option<SessionLog>,
+    encoding: Option<TextEncoding>,
 ) -> Result<(ShellHandle, TmuxStart), SshError> {
-    let mut channel = open_pty_channel(handle, rows, cols, forward_agent).await?;
+    let mut channel = open_pty_channel(handle, rows, cols, forward_agent, None).await?;
     let reason = match crate::tmux::start(&mut channel, session).await {
         Ok((start, output)) => {
             tracing::info!(rows, cols, session, ?start, "shell opened in tmux");
-            return Ok((start_shell_worker(channel, rows, cols, output, log), start));
+            let shell = start_shell_worker(channel, rows, cols, output, log, None);
+            return Ok((shell, start));
         }
         Err(reason) => reason,
     };
@@ -2026,13 +2100,13 @@ async fn open_tmux_channel(
     let closing = async { while channel.wait().await.is_some() {} };
     let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, closing).await;
 
-    let channel = open_pty_channel(handle, rows, cols, forward_agent).await?;
+    let channel = open_pty_channel(handle, rows, cols, forward_agent, encoding).await?;
     channel
         .request_shell(true)
         .await
         .map_err(|e| SshError::ShellOpen(e.to_string()))?;
     let note = format!("\x1b[2m{reason}\x1b[0m\r\n").into_bytes();
-    let shell = start_shell_worker(channel, rows, cols, note, log);
+    let shell = start_shell_worker(channel, rows, cols, note, log, encoding);
     Ok((shell, TmuxStart::PlainShell))
 }
 
@@ -2041,6 +2115,7 @@ async fn open_pty_channel(
     rows: u16,
     cols: u16,
     forward_agent: bool,
+    encoding: Option<TextEncoding>,
 ) -> Result<Channel<client::Msg>, SshError> {
     let channel = handle
         .channel_open_session()
@@ -2063,7 +2138,7 @@ async fn open_pty_channel(
             rows as u32,
             0,
             0,
-            &PTY_MODES,
+            &pty_modes(encoding),
         )
         .await
         .map_err(|e| SshError::ShellOpen(e.to_string()))?;
@@ -2078,6 +2153,7 @@ fn start_shell_worker(
     cols: u16,
     output: Vec<u8>,
     log: Option<SessionLog>,
+    encoding: Option<TextEncoding>,
 ) -> ShellHandle {
     let (cmd_tx, cmd_rx) = async_channel::bounded(64);
     let (event_tx, event_rx) = async_channel::bounded(64);
@@ -2094,6 +2170,7 @@ fn start_shell_worker(
         signals.clone(),
         output,
         log,
+        encoding,
     ));
 
     ShellHandle::new(cmd_tx, event_rx, visible_tx, signals)

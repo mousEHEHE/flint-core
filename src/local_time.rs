@@ -67,6 +67,16 @@ pub fn unix_to_ymd(ts: i64) -> (i64, i64, i64) {
     (y, m, d)
 }
 
+/// The start of that day; undoes [`unix_to_ymd`].
+pub fn ymd_to_unix(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    (era * 146_097 + doe - 719_468) * 86_400
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,6 +89,14 @@ mod tests {
         assert_eq!(unix_to_ymd(1_709_164_800), (2024, 2, 29));
         assert_eq!(unix_to_ymd(1_709_251_199), (2024, 2, 29));
         assert_eq!(unix_to_ymd(1_709_251_200), (2024, 3, 1));
+    }
+
+    #[test]
+    fn a_date_goes_back_to_its_unix_time() {
+        for day in (-200_000..200_000).map(|day| day * 86_400) {
+            let (year, month, of_month) = unix_to_ymd(day);
+            assert_eq!(ymd_to_unix(year, month, of_month), day);
+        }
     }
 
     #[test]

@@ -195,6 +195,7 @@ mod session_tests {
     use crate::local_shell::{spawn_pty, LocalPty, PtyEvent};
     use crate::shell::{ShellEvent, ShellHandle};
     use crate::ssh::{AuthCredential, SshConnectionEvent, SshHop, SshRoute};
+    use crate::text_encoding::TextEncoding;
 
     /// What the server does with a command, as a host without tmux or without `sh` would.
     #[derive(Clone)]
@@ -356,6 +357,14 @@ mod session_tests {
     }
 
     async fn connect(home: &TestHome, exec: Exec) -> SshConnection {
+        connect_with(home, exec, None).await
+    }
+
+    async fn connect_with(
+        home: &TestHome,
+        exec: Exec,
+        text_encoding: Option<TextEncoding>,
+    ) -> SshConnection {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let host = Host {
@@ -383,6 +392,7 @@ mod session_tests {
                 totp: None,
                 forward_agent: false,
                 is_legacy: false,
+                text_encoding,
             },
             proxy: None,
         });
@@ -554,6 +564,20 @@ mod session_tests {
             type_line(&shell, "echo alive-$((3 + 3))").await;
             let screen = wait_for(&shell, "alive-6").await;
             assert!(screen.contains(note), "{screen}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tmux_speaks_utf_8_where_the_normal_shell_has_another_encoding() {
+        let Some(home) = TestHome::new("") else {
+            return;
+        };
+        for (exec, typed) in [(Exec::Run("sh"), "d0 b4 d0 b0"), (Exec::Refuse, "c4 c1")] {
+            let connection = connect_with(&home, exec, Some(encoding_rs::KOI8_R)).await;
+            let opened = connection.open_tmux_shell(24, 80, session_name(1), None);
+            let (shell, _) = opened.await.unwrap();
+            type_line(&shell, "printf 'да' | od -An -tx1 | tr -s ' '").await;
+            wait_for(&shell, typed).await;
         }
     }
 

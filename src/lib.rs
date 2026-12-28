@@ -25,6 +25,7 @@ pub mod ssh_agent;
 pub mod ssh_target;
 pub mod term_emulator;
 pub mod terminal_folder;
+pub mod text_encoding;
 pub mod tmux;
 pub mod totp;
 pub mod transfer_resume;

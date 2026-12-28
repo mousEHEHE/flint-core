@@ -762,7 +762,12 @@ pub struct ServerEntry {
     /// An old server: SHA-1 key exchange and CBC ciphers are offered to it too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_legacy: bool,
-    /// `had_extras` for `is_legacy`, which 0.3.0 and 0.3.1 drop while they keep the other three.
+    /// What the terminal of an old server prints, by `encoding_rs` name. `None` is UTF-8, and so
+    /// is a name this build does not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_encoding: Option<String>,
+    /// `had_extras` for `is_legacy` and `text_encoding`, which 0.3.0 and 0.3.1 drop while they
+    /// keep the other three.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub had_legacy: bool,
     pub created_at: i64,
@@ -802,6 +807,7 @@ impl fmt::Debug for ServerEntry {
             .field("is_tmux", &self.is_tmux)
             .field("had_extras", &self.had_extras)
             .field("is_legacy", &self.is_legacy)
+            .field("text_encoding", &self.text_encoding)
             .field("had_legacy", &self.had_legacy)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
@@ -816,9 +822,9 @@ impl ServerEntry {
         self.had_extras || self.color.is_some() || self.totp.is_some() || self.is_tmux
     }
 
-    /// The same for `is_legacy`.
+    /// The same for `is_legacy` and `text_encoding`.
     fn knows_legacy(&self) -> bool {
-        self.had_legacy || self.is_legacy
+        self.had_legacy || self.is_legacy || self.text_encoding.is_some()
     }
 
     /// Take over what an older build dropped from this version. Returns whether it did.
@@ -833,6 +839,7 @@ impl ServerEntry {
         let has_lost_legacy = !self.knows_legacy() && other.knows_legacy();
         if has_lost_legacy {
             self.is_legacy = other.is_legacy;
+            self.text_encoding = other.text_encoding.clone();
             self.had_legacy = true;
         }
         has_lost_extras || has_lost_legacy

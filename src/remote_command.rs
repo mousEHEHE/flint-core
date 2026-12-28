@@ -447,6 +447,7 @@ pub(crate) mod tests {
                 totp: None,
                 forward_agent: false,
                 is_legacy: false,
+                text_encoding: None,
             },
             proxy: None,
         });

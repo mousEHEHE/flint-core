@@ -24,7 +24,8 @@ pub const MAX_ITEM_BYTES: usize = 64 * 1024;
 const ITEM_FORMAT: u8 = 1;
 /// Raise it when a record gets a new field, and name the field in `as_format` and the record's
 /// `restore_extras`: every device then reads its vaults again for what it had dropped.
-/// 1 brought `color`, `totp` and `is_tmux`, 2 brought `is_legacy` and a key's `certificate`.
+/// 1 brought `color`, `totp` and `is_tmux`, 2 brought `is_legacy`,
+/// `text_encoding` and a key's `certificate`.
 const RECORD_FORMAT: u32 = 2;
 const ITEM_KEY_PURPOSE: &str = "flint items v1";
 const AUTH_KEY_PURPOSE: &str = "flint auth v1";
@@ -316,6 +317,7 @@ impl Record {
             Record::Entry(entry) => {
                 if format < 2 {
                     entry.is_legacy = false;
+                    entry.text_encoding = None;
                     entry.had_legacy = false;
                 }
                 if format < 1 {
@@ -2065,6 +2067,7 @@ mod tests {
             is_tmux: false,
             had_extras: false,
             is_legacy: false,
+            text_encoding: None,
             had_legacy: false,
             forward_agent: false,
             id: Uuid::new_v4(),

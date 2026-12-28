@@ -1743,6 +1743,7 @@ mod tests {
             is_tmux: false,
             had_extras: false,
             is_legacy: false,
+            text_encoding: None,
             had_legacy: false,
             forward_agent: false,
             id: Uuid::new_v4(),

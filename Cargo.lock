@@ -858,6 +858,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "encoding_rs"
+version = "0.8.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75030f3c4f45dafd7586dd6780965a8c7e8e285a5ecb86713e63a79c5b2766f3"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
 name = "enum_dispatch"
 version = "0.3.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -960,6 +969,7 @@ dependencies = [
  "ciborium",
  "dirs",
  "ed25519-dalek 2.2.0",
+ "encoding_rs",
  "futures",
  "hkdf 0.12.4",
  "hmac 0.12.1",

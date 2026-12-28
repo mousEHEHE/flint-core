@@ -128,6 +128,7 @@ async fn sign_in(
             totp: None,
             forward_agent: false,
             is_legacy: false,
+            text_encoding: None,
         },
         proxy: None,
     });
@@ -215,6 +216,7 @@ async fn sign_in_to_old(
             totp: None,
             forward_agent: false,
             is_legacy,
+            text_encoding: None,
         },
         proxy: None,
     });
@@ -363,6 +365,7 @@ async fn code_sign_in(
             totp: Some(TotpSecret::parse(secret).unwrap()),
             forward_agent: false,
             is_legacy: false,
+            text_encoding: None,
         },
         proxy: None,
     });
@@ -624,6 +627,7 @@ async fn sign_in_with_certificate(
             totp: None,
             forward_agent: false,
             is_legacy: false,
+            text_encoding: None,
         },
         proxy: None,
     });
@@ -715,6 +719,7 @@ fn a_new_certificate_reaches_every_hop_with_its_key() {
         totp: None,
         forward_agent: false,
         is_legacy: false,
+        text_encoding: None,
     };
     let key = some_key();
     let AuthCredential::PrivateKey { pem, .. } = key.clone() else {

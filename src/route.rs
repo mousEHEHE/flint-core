@@ -5,6 +5,7 @@ use zeroize::Zeroizing;
 
 use crate::connection::ResolvedProxy;
 use crate::ssh::{self, AuthCredential, KeyIssue, SshHop, SshRoute};
+use crate::text_encoding::find_encoding;
 use crate::totp::TotpSecret;
 use crate::vault::{AuthMethod, ProxyKind, ServerEntry, VaultManager};
 
@@ -170,6 +171,7 @@ fn hop(vault: &VaultManager, entry: &ServerEntry, credential: AuthCredential) ->
         totp: code_secret(vault, entry),
         forward_agent: entry.forward_agent,
         is_legacy: entry.is_legacy,
+        text_encoding: find_encoding(entry.text_encoding.as_deref()),
     }
 }
 

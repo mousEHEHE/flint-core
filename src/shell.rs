@@ -12,6 +12,7 @@ use crate::password_prompt::is_password_prompt;
 use crate::session_log::SessionLog;
 use crate::term_emulator::{BadPattern, CommandInfo, TermEmulator};
 use crate::terminal_folder::{FolderTracker, ShellFolder};
+use crate::text_encoding::{self, TextEncoding};
 
 /// While the window cannot be seen (minimized, hidden or fully covered), workers keep feeding
 /// the emulator but stop copying the screen, and send one fresh copy when it shows again.
@@ -606,6 +607,7 @@ pub async fn handle_shell_commands(
         Arc::default(),
         Vec::new(),
         None,
+        None,
     )
     .await
 }
@@ -620,7 +622,9 @@ pub(crate) async fn run_shell(
     signals: Arc<ShellSignals>,
     first_output: Vec<u8>,
     log: Option<SessionLog>,
+    encoding: Option<TextEncoding>,
 ) {
+    let mut decoder = encoding.map(|encoding| encoding.new_decoder_without_bom_handling());
     if let Some(log) = &log {
         log.resize(initial_cols).await;
     }
@@ -661,7 +665,10 @@ pub(crate) async fn run_shell(
                 match cmd {
                     Ok(ShellCmd::Input(data)) => {
                         // It may be a password.
-                        let data = zeroize::Zeroizing::new(data);
+                        let mut data = zeroize::Zeroizing::new(data);
+                        if let Some(encoding) = encoding {
+                            data = text_encoding::encode(encoding, &data);
+                        }
                         emulator.scroll_to_bottom();
                         if let Err(e) = link.send(data.as_slice()).await {
                             let _ = event_tx.send(ShellEvent::Error(format!("send input: {e}"))).await;
@@ -766,7 +773,10 @@ pub(crate) async fn run_shell(
                         }
                         let mut output = Vec::new();
                         match event {
-                            LinkEvent::Output(data) => {
+                            LinkEvent::Output(mut data) => {
+                                if let Some(decoder) = &mut decoder {
+                                    data = text_encoding::decode(decoder, &data);
+                                }
                                 emulator.advance(&data);
                                 output = data;
                             }
