@@ -403,6 +403,7 @@ pub enum SshCmd {
     StopForward {
         id: String,
     },
+    StopX11,
 }
 
 /// A one-shot remote command. Yields raw stdout chunks and closes when the
@@ -975,6 +976,11 @@ impl SshConnection {
             tracing::warn!(id, "cannot stop a forward: the connection is closed");
         }
     }
+
+    /// Windows that are open stay, no new ones open. A closed connection has nothing to stop.
+    pub async fn stop_x11(&self) {
+        let _ = self.cmd_tx.send(SshCmd::StopX11).await;
+    }
 }
 
 #[derive(Clone)]
@@ -1519,7 +1525,7 @@ async fn run_connection(
     });
 
     let x11 = display.map(|display| X11Forward::new(display, forward_event_tx.clone()));
-    let x11 = x11.map(std::rc::Rc::new);
+    let mut x11 = x11.map(std::rc::Rc::new);
 
     let mut forwards: HashMap<String, RunningForward> = HashMap::new();
 
@@ -1581,6 +1587,7 @@ async fn run_connection(
                     SshCmd::StopForward { id } => {
                         stop_forward(&handle, &id, &mut forwards, &forward_event_tx).await;
                     }
+                    SshCmd::StopX11 => x11 = None,
                 }
             }
             msg = forward_rx.recv() => {
@@ -3916,7 +3923,11 @@ pub fn check_key_passphrase(pem: &str, passphrase: Option<&str>) -> Option<KeyIs
     }
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 const ONLY_OLD_ALGORITHMS: &str = "This server only knows old, weak algorithms. Turn on “Old servers and routers” in Settings > Sidebar & panels, then “Allow old encryption” in this host's settings.";
+// The phone app does not have these settings.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+const ONLY_OLD_ALGORITHMS: &str = "This server only knows old, weak algorithms. In Flint on your computer, turn on “Old servers and routers” in Settings > Sidebar & panels, then “Allow old encryption” in this host's settings.";
 
 /// Whether the host could connect if it was marked as an old server.
 fn has_legacy_algorithm(kind: &russh::AlgorithmKind, theirs: &[String]) -> bool {

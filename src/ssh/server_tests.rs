@@ -997,6 +997,27 @@ async fn a_program_on_the_server_reaches_the_x_server_with_the_real_cookie() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn no_window_opens_after_x11_was_stopped() {
+    let x_server = FakeXServer::new().await;
+    let (connection, asked) = sign_in_to_x11_host(true, Some(x_server.display(true))).await;
+    let _shell = connection.open_shell(24, 80, None).await.unwrap();
+    let (_, handle) = asked_until("shell", &asked).await;
+    soon(handle.channel_open_x11("127.0.0.1", 1)).await.unwrap();
+
+    connection.stop_x11().await;
+    // Comes after the stop, so once it is answered the stop has been handled.
+    let _exec = connection.open_exec("true".into()).await.unwrap();
+    assert!(soon(handle.channel_open_x11("127.0.0.1", 1)).await.is_err());
+    // A shell opened from now on does not ask for windows.
+    let _next = connection.open_shell(24, 80, None).await.unwrap();
+    let (texts, _) = asked_until("shell", &asked).await;
+    assert!(
+        !texts.iter().any(|text| text.starts_with("x11")),
+        "{texts:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_program_without_the_right_cookie_never_reaches_the_x_server() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let x_server = FakeXServer::new().await;
