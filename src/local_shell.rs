@@ -78,6 +78,7 @@ fn open_with_shell(
                     Vec::new(),
                     None,
                     None,
+                    None,
                 )
                 .await;
             });

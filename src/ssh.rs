@@ -16,7 +16,7 @@ use crate::connection::{is_loopback_bind, ForwardKind, ForwardSpec, ResolvedProx
 use crate::forward::{ForwardMsg, RunningForward};
 use crate::local_time::date_and_minute;
 use crate::session_log::SessionLog;
-use crate::shell::{run_shell, ShellHandle};
+use crate::shell::{run_shell, PreviousScreen, ShellHandle};
 use crate::text_encoding::TextEncoding;
 use crate::tmux::TmuxStart;
 use crate::totp::{prompt_kind, PromptKind, TotpSecret};
@@ -376,6 +376,7 @@ pub enum SshCmd {
     OpenShellChannel {
         rows: u16,
         cols: u16,
+        previous: Option<PreviousScreen>,
         log: Option<SessionLog>,
         reply: tokio::sync::oneshot::Sender<Result<ShellHandle, SshError>>,
     },
@@ -384,6 +385,7 @@ pub enum SshCmd {
         rows: u16,
         cols: u16,
         session: String,
+        previous: Option<PreviousScreen>,
         log: Option<SessionLog>,
         reply: tokio::sync::oneshot::Sender<Result<(ShellHandle, TmuxStart), SshError>>,
     },
@@ -904,11 +906,23 @@ impl SshConnection {
         cols: u16,
         log: Option<SessionLog>,
     ) -> Result<ShellHandle, SshError> {
+        self.open_shell_after(None, rows, cols, log).await
+    }
+
+    /// Like `open_shell`, below the output of the shell it replaces after a reconnect.
+    pub async fn open_shell_after(
+        &self,
+        previous: Option<PreviousScreen>,
+        rows: u16,
+        cols: u16,
+        log: Option<SessionLog>,
+    ) -> Result<ShellHandle, SshError> {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         self.cmd_tx
             .send(SshCmd::OpenShellChannel {
                 rows,
                 cols,
+                previous,
                 log,
                 reply: reply_tx,
             })
@@ -924,6 +938,7 @@ impl SshConnection {
         rows: u16,
         cols: u16,
         session: String,
+        previous: Option<PreviousScreen>,
         log: Option<SessionLog>,
     ) -> Result<(ShellHandle, TmuxStart), SshError> {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
@@ -932,6 +947,7 @@ impl SshConnection {
                 rows,
                 cols,
                 session,
+                previous,
                 log,
                 reply: reply_tx,
             })
@@ -1544,22 +1560,23 @@ async fn run_connection(
                             let _ = reply.send(open_sftp_channel(&handle, self_tx).await);
                         });
                     }
-                    SshCmd::OpenShellChannel { rows, cols, log, reply } => {
+                    SshCmd::OpenShellChannel { rows, cols, previous, log, reply } => {
                         let (handle, x11) = (handle.clone(), x11.clone());
                         tokio::task::spawn_local(async move {
                             let shell = open_shell_channel(
-                                &handle, rows, cols, forward_agent, x11.as_deref(), log, encoding,
+                                &handle, rows, cols, forward_agent, x11.as_deref(), previous, log,
+                                encoding,
                             )
                             .await;
                             let _ = reply.send(shell);
                         });
                     }
-                    SshCmd::OpenTmuxShell { rows, cols, session, log, reply } => {
+                    SshCmd::OpenTmuxShell { rows, cols, session, previous, log, reply } => {
                         let (handle, x11) = (handle.clone(), x11.clone());
                         tokio::task::spawn_local(async move {
                             let shell = open_tmux_channel(
-                                &handle, rows, cols, forward_agent, x11.as_deref(), &session, log,
-                                encoding,
+                                &handle, rows, cols, forward_agent, x11.as_deref(), &session,
+                                previous, log, encoding,
                             )
                             .await;
                             let _ = reply.send(shell);
@@ -2092,6 +2109,7 @@ async fn open_shell_channel(
     cols: u16,
     forward_agent: bool,
     x11: Option<&X11Forward>,
+    previous: Option<PreviousScreen>,
     log: Option<SessionLog>,
     encoding: Option<TextEncoding>,
 ) -> Result<ShellHandle, SshError> {
@@ -2101,7 +2119,7 @@ async fn open_shell_channel(
         .await
         .map_err(|e| SshError::ShellOpen(e.to_string()))?;
     tracing::info!(rows, cols, "shell channel opened");
-    let shell = start_shell_worker(channel, rows, cols, Vec::new(), log, encoding);
+    let shell = start_shell_worker(channel, rows, cols, Vec::new(), previous, log, encoding);
     Ok(shell)
 }
 
@@ -2114,6 +2132,7 @@ async fn open_tmux_channel(
     forward_agent: bool,
     x11: Option<&X11Forward>,
     session: &str,
+    previous: Option<PreviousScreen>,
     log: Option<SessionLog>,
     encoding: Option<TextEncoding>,
 ) -> Result<(ShellHandle, TmuxStart), SshError> {
@@ -2121,7 +2140,7 @@ async fn open_tmux_channel(
     let reason = match crate::tmux::start(&mut channel, session).await {
         Ok((start, output)) => {
             tracing::info!(rows, cols, session, ?start, "shell opened in tmux");
-            let shell = start_shell_worker(channel, rows, cols, output, log, None);
+            let shell = start_shell_worker(channel, rows, cols, output, previous, log, None);
             return Ok((shell, start));
         }
         Err(reason) => reason,
@@ -2138,7 +2157,7 @@ async fn open_tmux_channel(
         .await
         .map_err(|e| SshError::ShellOpen(e.to_string()))?;
     let note = format!("\x1b[2m{reason}\x1b[0m\r\n").into_bytes();
-    let shell = start_shell_worker(channel, rows, cols, note, log, encoding);
+    let shell = start_shell_worker(channel, rows, cols, note, previous, log, encoding);
     Ok((shell, TmuxStart::PlainShell))
 }
 
@@ -2189,6 +2208,7 @@ fn start_shell_worker(
     rows: u16,
     cols: u16,
     output: Vec<u8>,
+    previous: Option<PreviousScreen>,
     log: Option<SessionLog>,
     encoding: Option<TextEncoding>,
 ) -> ShellHandle {
@@ -2206,6 +2226,7 @@ fn start_shell_worker(
         visible_rx,
         signals.clone(),
         output,
+        previous,
         log,
         encoding,
     ));

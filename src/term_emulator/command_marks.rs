@@ -86,6 +86,17 @@ pub(super) struct CommandMarks {
     has_run_marks: bool,
 }
 
+impl CommandMarks {
+    /// The old commands for a new shell, whose habits are not known yet.
+    pub(super) fn continued(self) -> Self {
+        Self {
+            current: self.current,
+            commands: self.commands,
+            ..Self::default()
+        }
+    }
+}
+
 /// The prompt or the end of an input on a row.
 struct Tag {
     line: i32,

@@ -202,6 +202,43 @@ impl TermEmulator {
         }
     }
 
+    /// The same text for a new shell, which starts below `note`. The old one took its modes, its
+    /// full-screen program and its half-read sequences with it.
+    pub(crate) fn continued(mut self, rows: u16, cols: u16, note: &str) -> Self {
+        self.end_sync();
+        if self.is_alternate_screen() {
+            self.term.swap_alt();
+        }
+        self.move_cursor_to_last_text();
+
+        let mut next = Self::new(self.term.screen_lines() as u16, self.term.columns() as u16);
+        std::mem::swap(next.term.grid_mut(), self.term.grid_mut());
+        next.term.grid_mut().update_history(next.scrollback_lines);
+        next.marks = self.marks.continued();
+        next.resize(rows, cols);
+
+        let new_line = if next.move_cursor_to_last_text() {
+            "\r\n"
+        } else {
+            ""
+        };
+        next.advance(format!("{new_line}\x1b[2m{note}\x1b[0m\r\n").as_bytes());
+        next
+    }
+
+    /// False when the screen is empty.
+    fn move_cursor_to_last_text(&mut self) -> bool {
+        let last_line = self.term.screen_lines() as i32 - 1;
+        let grid = self.term.grid_mut();
+        let last_text = (0..=last_line)
+            .rev()
+            .find(|line| grid[Line(*line)].into_iter().any(|cell| cell.c != ' '));
+        grid.cursor = Default::default();
+        grid.saved_cursor = Default::default();
+        grid.cursor.point.line = Line(last_text.unwrap_or(0));
+        last_text.is_some()
+    }
+
     /// The cursor shape the app asked for (DECSCUSR); `None` when it did not or reset it.
     pub fn app_cursor_shape(&self) -> Option<AppCursorShape> {
         match self.term.cursor_style().shape {
@@ -977,6 +1014,44 @@ mod tests {
         let snapshot = emulator.snapshot();
         assert!(!snapshot.is_app_cursor);
         assert!(snapshot.is_alternate_scroll);
+    }
+
+    #[test]
+    fn a_new_shell_goes_on_below_the_old_text() {
+        let mut emulator = emulator_with(&["1", "2", "3", "4", "5", "6", "7"]);
+        emulator.advance(b"$ vim");
+        // vim has the whole screen, and the link drops in the middle of a sequence.
+        emulator
+            .advance(b"\x07\x1b[?1049h\x1b[?1000h\x1b[?2004h\x1b[?1h\x1b[2;4r\x1b[31mtext\x1b[3");
+        let mut emulator = emulator.continued(4, 30, "back");
+        let snapshot = emulator.snapshot();
+        assert!(!snapshot.alt_screen && !snapshot.bracketed_paste && !snapshot.is_app_cursor);
+        assert!(!snapshot.mouse_mode.any_active());
+        assert_eq!(emulator.bell_count(), 0);
+
+        emulator.advance(b"1m$ ls\r\na\r\nb\r\nc\r\nd");
+        assert_eq!(
+            emulator.all_text(),
+            "1\n2\n3\n4\n5\n6\n7\n$ vim\nback\n1m$ ls\na\nb\nc\nd"
+        );
+    }
+
+    #[test]
+    fn a_reconnect_on_an_empty_screen_starts_at_its_top() {
+        let mut emulator = TermEmulator::new(4, 20).continued(4, 20, "back");
+        emulator.advance(b"$");
+        assert_eq!(emulator.all_text(), "back\n$");
+    }
+
+    #[test]
+    fn a_reconnect_does_not_move_a_user_who_reads_old_output() {
+        let mut emulator = emulator_with(&["1", "2", "3", "4", "5", "6", "7", "8", "9"]);
+        emulator.scroll_to(ScrollTarget::Top);
+        let first_row = |emulator: &TermEmulator| emulator.snapshot().cells[0][0].c;
+        assert_eq!(first_row(&emulator), '1');
+        let mut emulator = emulator.continued(6, 20, "back");
+        emulator.advance(b"$ ls\r\na\r\nb\r\n");
+        assert_eq!(first_row(&emulator), '1');
     }
 
     #[test]
