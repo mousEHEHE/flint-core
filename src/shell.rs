@@ -25,6 +25,9 @@ const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(4);
 /// A hidden tab tells the UI about new output at most this often, not per chunk.
 const HIDDEN_OUTPUT_INTERVAL: Duration = Duration::from_secs(1);
 
+/// The old screen is in memory, so only a worker that hangs takes longer.
+const TAKE_SCREEN_TIMEOUT: Duration = Duration::from_secs(1);
+
 pub fn is_window_visible() -> bool {
     *IS_WINDOW_VISIBLE.borrow()
 }
@@ -357,6 +360,31 @@ impl ShellHandle {
     }
 }
 
+/// The screen of a shell that lost its connection, for the one that takes its place.
+pub struct PreviousScreen {
+    pub shell: ShellHandle,
+    /// Printed between the old output and the new.
+    pub note: String,
+}
+
+impl PreviousScreen {
+    /// An empty screen when the old one does not answer.
+    async fn take(self, rows: u16, cols: u16) -> TermEmulator {
+        let (reply, taken) = oneshot::channel();
+        let asking = async {
+            let _ = self.shell.cmd_tx.send(ShellCmd::TakeScreen { reply }).await;
+            taken.await.ok()
+        };
+        match tokio::time::timeout(TAKE_SCREEN_TIMEOUT, asking).await {
+            Ok(Some(emulator)) => emulator.continued(rows, cols, &self.note),
+            _ => {
+                tracing::warn!("the output from before the reconnect is lost");
+                TermEmulator::new(rows, cols)
+            }
+        }
+    }
+}
+
 pub enum ShellCmd {
     Input(Vec<u8>),
     /// Not `Input`: that would scroll back to the prompt.
@@ -411,6 +439,9 @@ pub enum ShellCmd {
         reply: oneshot::Sender<Option<String>>,
     },
     ClearScrollback,
+    TakeScreen {
+        reply: oneshot::Sender<TermEmulator>,
+    },
 }
 
 pub enum ShellEvent {
@@ -608,6 +639,7 @@ pub async fn handle_shell_commands(
         Vec::new(),
         None,
         None,
+        None,
     )
     .await
 }
@@ -621,6 +653,7 @@ pub(crate) async fn run_shell(
     mut tab_visibility: watch::Receiver<bool>,
     signals: Arc<ShellSignals>,
     first_output: Vec<u8>,
+    previous: Option<PreviousScreen>,
     log: Option<SessionLog>,
     encoding: Option<TextEncoding>,
 ) {
@@ -639,7 +672,10 @@ pub(crate) async fn run_shell(
         cmd_rx,
         event_tx,
     } = &mut screen;
-    let emulator = emulator.insert(TermEmulator::new(initial_rows, initial_cols));
+    let emulator = emulator.insert(match previous {
+        Some(previous) => previous.take(initial_rows, initial_cols).await,
+        None => TermEmulator::new(initial_rows, initial_cols),
+    });
     let mut folder_tracker = FolderTracker::default();
     let mut window_visibility = IS_WINDOW_VISIBLE.subscribe();
     let mut is_snapshot_stale = false;
@@ -891,6 +927,13 @@ fn apply_screen_command(emulator: &mut TermEmulator, cmd: ShellCmd) -> bool {
             return false;
         }
         ShellCmd::ClearScrollback => emulator.clear_scrollback(),
+        ShellCmd::TakeScreen { reply } => {
+            let taken = std::mem::replace(emulator, TermEmulator::new(1, 2));
+            if let Err(kept) = reply.send(taken) {
+                *emulator = kept;
+            }
+            return false;
+        }
     }
     true
 }
@@ -932,6 +975,14 @@ fn serve_closed_screen(
     emulator.end_sync();
     let _ = event_tx.send_blocking(ShellEvent::Snapshot(emulator.snapshot()));
     while let Ok(cmd) = cmd_rx.recv_blocking() {
+        // The tab may show its last snapshot for a moment more, so no empty one follows.
+        if let ShellCmd::TakeScreen { reply } = cmd {
+            match reply.send(emulator) {
+                Ok(()) => return,
+                Err(kept) => emulator = kept,
+            }
+            continue;
+        }
         if apply_screen_command(&mut emulator, cmd) {
             let _ = event_tx.send_blocking(ShellEvent::Snapshot(emulator.snapshot()));
         }

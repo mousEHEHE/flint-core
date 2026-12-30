@@ -820,6 +820,7 @@ impl server::Handler for X11Host {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.answer("shell".into(), true, channel, session);
+        let _ = session.data(channel, &b"1\r\n2\r\n$ "[..]);
         Ok(())
     }
 
@@ -1057,7 +1058,7 @@ async fn an_x_server_without_a_saved_cookie_is_reached_without_one() {
     let (connection, asked) = sign_in_to_x11_host(true, Some(x_server.display(false))).await;
     // The tmux path asks for it as well.
     let (_shell, start) = (connection
-        .open_tmux_shell(24, 80, "flint".into(), None)
+        .open_tmux_shell(24, 80, "flint".into(), None, None)
         .await)
         .unwrap();
     assert_eq!(start, TmuxStart::Created);
@@ -1110,4 +1111,43 @@ async fn a_host_without_x11_is_neither_asked_nor_let_in() {
     assert_eq!(texts, ["pty", "shell"]);
     let opened = soon(handle.channel_open_x11("127.0.0.1", 1)).await;
     assert!(opened.is_err());
+}
+
+async fn text_until(shell: &ShellHandle, expected: &str) {
+    let events = shell.subscribe();
+    let waiting = async {
+        while shell.all_text().await.as_deref() != Some(expected) {
+            events.recv().await.unwrap();
+        }
+    };
+    let waited = tokio::time::timeout(Duration::from_secs(10), waiting).await;
+    assert!(waited.is_ok(), "{:?}", shell.all_text().await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_output_stays_when_the_connection_drops_and_comes_back() {
+    let (first, asked) = sign_in_to_x11_host(false, None).await;
+    let old = first.open_shell(24, 80, None).await.unwrap();
+    text_until(&old, "1\n2\n$").await;
+    let (_, server) = asked_until("shell", &asked).await;
+    let events = first.subscribe_events();
+    let reason = russh::Disconnect::ByApplication;
+    let _ = server
+        .disconnect(reason, String::new(), String::new())
+        .await;
+    while !matches!(
+        soon(events.recv()).await,
+        Ok(SshConnectionEvent::Disconnected) | Err(_)
+    ) {}
+
+    let (second, _asked) = sign_in_to_x11_host(false, None).await;
+    let previous = PreviousScreen {
+        shell: old,
+        note: "back".to_string(),
+    };
+    let new = second
+        .open_shell_after(Some(previous), 30, 90, None)
+        .await
+        .unwrap();
+    text_until(&new, "1\n2\n$\nback\n1\n2\n$").await;
 }
