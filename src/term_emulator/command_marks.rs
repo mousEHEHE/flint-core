@@ -2,6 +2,7 @@
 //! A mark is a private hyperlink id on cells, so it follows reflow, scrolling and trimming.
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::term::cell::{Cell, Hyperlink};
 use alacritty_terminal::vte::ansi::Hyperlink as LinkAttribute;
@@ -38,6 +39,18 @@ pub enum CommandExit {
     Unknown,
     Ok,
     Failed(i32),
+}
+
+/// What the shell tells of the command it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandEvent {
+    Started,
+    Ended {
+        exit: CommandExit,
+        duration: Duration,
+    },
+    /// Another prompt came first: a shell inside this one, or a shell that marks no ends.
+    Lost,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -84,6 +97,8 @@ pub(super) struct CommandMarks {
     /// The shell marks where commands run or end, so a second prompt without that is the
     /// same prompt drawn again.
     has_run_marks: bool,
+    started_at: Option<Instant>,
+    events: Vec<CommandEvent>,
 }
 
 impl CommandMarks {
@@ -205,6 +220,12 @@ impl TermEmulator {
                 // Without a run it is an Enter on an empty line, and the code is an old one.
                 if phase == Phase::Output {
                     self.end_output(exit);
+                    if let Some(started_at) = self.marks.started_at.take() {
+                        self.marks.events.push(CommandEvent::Ended {
+                            exit,
+                            duration: started_at.elapsed(),
+                        });
+                    }
                 }
             }
             _ => {}
@@ -226,6 +247,8 @@ impl TermEmulator {
             Phase::Output => {
                 // Another shell inside this one, and its habits are not known yet.
                 self.marks.has_run_marks = false;
+                self.marks.started_at = None;
+                self.marks.events.push(CommandEvent::Lost);
                 false
             }
             Phase::Idle => false,
@@ -266,6 +289,8 @@ impl TermEmulator {
         self.stop_tagging();
         self.marks.has_run_marks = true;
         self.marks.phase = Phase::Output;
+        self.marks.started_at = Some(Instant::now());
+        self.marks.events.push(CommandEvent::Started);
         if let Some(command) = self.marks.commands.get_mut(&self.marks.current) {
             command.has_run = true;
         }
@@ -348,6 +373,11 @@ impl TermEmulator {
         (first..=line.min(self.term.bottommost_line().0))
             .rev()
             .filter_map(|line| self.tag_in_row(line))
+    }
+
+    /// What happened to commands since the last call, oldest first.
+    pub fn take_command_events(&mut self) -> Vec<CommandEvent> {
+        std::mem::take(&mut self.marks.events)
     }
 
     /// Whether there may be a command to jump to on this screen.
@@ -777,6 +807,43 @@ mod tests {
                 found("db$ exit", Unknown, None),
                 found("$", Unknown, None),
             ]
+        );
+    }
+
+    /// The events without their times.
+    fn events_after(output: &str) -> Vec<Option<CommandExit>> {
+        let events = emulator_after(8, 20, output).take_command_events();
+        let exits = events.into_iter().map(|event| match event {
+            CommandEvent::Started => None,
+            CommandEvent::Ended { exit, .. } => Some(exit),
+            CommandEvent::Lost => Some(Unknown),
+        });
+        exits.collect()
+    }
+
+    #[test]
+    fn starts_and_ends_are_told_once() {
+        let empty_enter = format!("{A}$ {B}\r\n{}", end(1));
+        let output = run("ls", "a\r\n", 0) + &empty_enter + &run("no", "", 1) + A + "$ " + B;
+        assert_eq!(
+            events_after(&output),
+            [None, Some(Done), None, Some(Failed(1))]
+        );
+        // vim marks nothing itself, and the shell's mark comes after its screen is gone.
+        let vim = run("vim", "\x1b[?1049hx\x1b[?1049l", 0);
+        assert_eq!(events_after(&vim), [None, Some(Done)]);
+
+        let mut emulator = emulator_after(8, 20, &output);
+        assert_eq!(emulator.take_command_events().len(), 4);
+        assert_eq!(emulator.take_command_events(), []);
+    }
+
+    #[test]
+    fn a_command_that_opens_a_marked_shell_never_ends() {
+        let output = format!("{A}$ {B}ssh db\r\n{C}{A}db$ {B}exit\r\n{C}{}", end(0));
+        assert_eq!(
+            events_after(&output),
+            [None, Some(Unknown), None, Some(Done)]
         );
     }
 
