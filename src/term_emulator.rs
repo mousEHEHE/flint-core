@@ -24,7 +24,7 @@ use crate::terminal_folder::{OscScanner, OSC_COMMAND};
 mod command_marks;
 
 use command_marks::CommandMarks;
-pub use command_marks::{CommandExit, CommandInfo};
+pub use command_marks::{CommandEvent, CommandExit, CommandInfo};
 
 /// Rows of scrollback kept per session, read when a terminal starts.
 static SCROLLBACK_LINES: AtomicUsize = AtomicUsize::new(10_000);

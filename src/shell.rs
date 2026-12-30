@@ -10,7 +10,7 @@ use tokio::time::Instant;
 
 use crate::password_prompt::is_password_prompt;
 use crate::session_log::SessionLog;
-use crate::term_emulator::{BadPattern, CommandInfo, TermEmulator};
+use crate::term_emulator::{BadPattern, CommandEvent, CommandInfo, TermEmulator};
 use crate::terminal_folder::{FolderTracker, ShellFolder};
 use crate::text_encoding::{self, TextEncoding};
 
@@ -24,6 +24,7 @@ const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(4);
 
 /// A hidden tab tells the UI about new output at most this often, not per chunk.
 const HIDDEN_OUTPUT_INTERVAL: Duration = Duration::from_secs(1);
+const COMMAND_EVENT_LIMIT: usize = 64;
 
 pub fn is_window_visible() -> bool {
     *IS_WINDOW_VISIBLE.borrow()
@@ -92,7 +93,6 @@ pub enum AppCursorShape {
 /// Cursor shape, bell count, title, folder and password prompt, read beside the snapshots. Kept out of
 /// `TermSnapshot` and `ShellEvent` so front ends that build or match those
 /// need no change.
-#[derive(Default)]
 pub(crate) struct ShellSignals {
     cursor_shape: AtomicU8,
     bells: AtomicU64,
@@ -100,6 +100,21 @@ pub(crate) struct ShellSignals {
     folder: Mutex<ShellFolder>,
     is_at_password_prompt: AtomicBool,
     has_command_marks: AtomicBool,
+    command_events: (Sender<CommandEvent>, Receiver<CommandEvent>),
+}
+
+impl Default for ShellSignals {
+    fn default() -> Self {
+        Self {
+            cursor_shape: AtomicU8::default(),
+            bells: AtomicU64::default(),
+            title: Mutex::default(),
+            folder: Mutex::default(),
+            is_at_password_prompt: AtomicBool::default(),
+            has_command_marks: AtomicBool::default(),
+            command_events: async_channel::bounded(COMMAND_EVENT_LIMIT),
+        }
+    }
 }
 
 impl ShellSignals {
@@ -118,6 +133,9 @@ impl ShellSignals {
             .store(is_asking, Ordering::Relaxed);
         self.has_command_marks
             .store(emulator.has_command_marks(), Ordering::Relaxed);
+        for event in emulator.take_command_events() {
+            let _ = self.command_events.0.force_send(event);
+        }
         let title = emulator.take_title();
         if let Some(folder) = tracker.update(output, title.as_deref()) {
             if let Ok(mut current) = self.folder.lock() {
@@ -179,6 +197,12 @@ impl ShellHandle {
     /// Whether the shell marks its commands, and no program has the whole screen.
     pub fn has_command_marks(&self) -> bool {
         self.signals.has_command_marks.load(Ordering::Relaxed)
+    }
+
+    /// Each event goes to one reader only. Unlike the snapshots, they come at once also while
+    /// the terminal is hidden. A front end that never reads them loses the oldest.
+    pub fn command_events(&self) -> Receiver<CommandEvent> {
+        self.signals.command_events.1.clone()
     }
 
     /// The title a program set (OSC 0 and 2), safe to show. Read it when `bell_count` is read.
